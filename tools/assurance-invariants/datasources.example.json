@@ -1,0 +1,4 @@
+{
+  "app_test": {"type": "mysql", "env_prefix": "APP_TEST_DB"},
+  "app_prod": {"type": "mysql", "env_prefix": "APP_PROD_DB"}
+}

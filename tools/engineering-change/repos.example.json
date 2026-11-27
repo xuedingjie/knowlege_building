@@ -1,0 +1,8 @@
+{
+  "code_root": "code_repository",
+  "repos": [
+    {"alias": "order-service", "language": "Java", "path": "java/order-service"},
+    {"alias": "billing-go", "language": "Go", "path": "go/billing-go"},
+    {"alias": "legacy-php", "language": "PHP", "path": "php/legacy-php"}
+  ]
+}
