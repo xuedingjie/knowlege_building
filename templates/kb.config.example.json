@@ -1,0 +1,27 @@
+{
+  "project_name": "YourProject",
+  "kb_root": ".",
+  "code_root": "../repos",
+  "out_dir": "_proofcore",
+  "active_since": "2024-01-01",
+  "max_card_lines": 260,
+  "domains": ["core-domain", "platform-runtime"],
+  "core_tables": ["orders", "ledger_account"],
+  "java_package_prefixes": ["com.yourcompany"],
+  "fe_api_prefixes": ["/api/", "/admin-api/", "/app-api/", "/v1/"],
+  "service_repo_map": {},
+  "url_hint_repo_map": {},
+  "frontend_isolation_prefixes": [],
+  "uncloned_known_gaps": [],
+  "forbidden_link_patterns": ["private/", "docs/private/"],
+  "require_nonempty_tables": ["repos"],
+  "triggers": {
+    "TRG-01": {"title": "核心状态机与对外可见性", "domains": ["core-domain"], "tables": ["orders"], "locks": [], "entry_hints": [], "aliases": ["状态", "state", "visibility", "隐藏"]},
+    "TRG-02": {"title": "资金账务、余额与退款对账", "domains": ["core-domain"], "tables": ["ledger_account"], "locks": [], "entry_hints": [], "aliases": ["支付", "退款", "余额", "payment", "refund", "ledger"]},
+    "TRG-03": {"title": "跨仓共享表、分布式锁与异步任务竞争", "domains": ["core-domain", "platform-runtime"], "tables": [], "locks": [], "entry_hints": [], "aliases": ["锁", "并发", "定时任务", "lock", "cron", "mq"]},
+    "TRG-04": {"title": "外部第三方集成与异步回调验签", "domains": ["core-domain", "platform-runtime"], "tables": [], "locks": [], "entry_hints": [], "aliases": ["回调", "webhook", "callback", "验签", "第三方"]},
+    "TRG-05": {"title": "老客户端协议兼容与跨端身份", "domains": ["core-domain", "platform-runtime"], "tables": [], "locks": [], "entry_hints": [], "aliases": ["老版本", "兼容", "客户端", "app", "h5", "client"]},
+    "TRG-06": {"title": "动态开关、权限隔离、加解密与多租户", "domains": ["platform-runtime"], "tables": [], "locks": [], "entry_hints": [], "aliases": ["开关", "权限", "租户", "switch", "config", "auth", "tenant"]}
+  },
+  "capability_known_gaps": []
+}

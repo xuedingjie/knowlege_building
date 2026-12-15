@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  test:
+    name: pytest (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install pytest (zero runtime dependencies)
+        run: python -m pip install --upgrade pytest
+
+      - name: Run test suite
+        run: pytest -v tests/
+
+      - name: Verify AcmeShop end-to-end demo
+        shell: bash
+        run: |
+          python engine/build_proofcore.py --config examples/acmeshop/kb/kb.config.json --scan-working-tree
+          python engine/kb.py --config examples/acmeshop/kb/kb.config.json validate --strict-size
+          python engine/kb.py --config examples/acmeshop/kb/kb.config.json impact --table wallet_account
+          python engine/kb.py --config examples/acmeshop/kb/kb.config.json prd-check "用户申请部分退款同时退还优惠券并扣减钱包余额"

@@ -1,0 +1,5 @@
+[project]
+name = "acme-promo-py"
+version = "1.0.0"
+description = "AcmeShop promotions coupon & cashback workers"
+requires-python = ">=3.10"

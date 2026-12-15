@@ -1,8 +1,29 @@
+# Python caches and bytecode
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
 .pytest_cache/
-.hypothesis/
-.env
-tools/engineering-change/repos.json
-tools/engineering-change/gate-config.json
-tools/assurance-invariants/datasources.json
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# ProofCore generated index artifacts (rebuilt deterministically from source + cards)
+_proofcore/*.sqlite
+_proofcore/*.sqlite-journal
+_proofcore/*.sqlite-wal
+_proofcore/*.sqlite-shm
+_proofcore/*.tmp
+_proofcore/*.json
+**/_proofcore/*.sqlite
+**/_proofcore/*.sqlite-journal
+**/_proofcore/*.sqlite-wal
+**/_proofcore/*.sqlite-shm
+**/_proofcore/*.tmp
+**/_proofcore/*.json
+
+# OS metadata
+.DS_Store
+Thumbs.db
+Desktop.ini

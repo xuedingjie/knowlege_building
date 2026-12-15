@@ -1,8 +1,0 @@
-{
-  "schema_version": 1,
-  "shared_repository": {
-    "remote": "<填写你自己的知识 Git 远端，例如 git@github.com:you/your-knowledge.git>",
-    "branch": "master",
-    "path_prefix": "knowledge"
-  }
-}

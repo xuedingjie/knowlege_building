@@ -1,0 +1,119 @@
+{
+  "project_name": "AcmeShop",
+  "kb_root": ".",
+  "code_root": "../sample-repos",
+  "out_dir": "_proofcore",
+  "active_since": "2025-01-01",
+  "max_card_lines": 260,
+  "domains": [
+    "orders",
+    "payments-wallet",
+    "promotions"
+  ],
+  "core_tables": [
+    "orders",
+    "wallet_account",
+    "refund_record",
+    "user_coupon"
+  ],
+  "preserve_schema_prefixes": [],
+  "java_package_prefixes": [
+    "com.acmeshop"
+  ],
+  "fe_api_prefixes": [
+    "/order/",
+    "/billing/",
+    "/promo/"
+  ],
+  "service_repo_map": {
+    "acme-billing-go": "acme-billing-go"
+  },
+  "url_hint_repo_map": {},
+  "frontend_isolation_prefixes": [],
+  "uncloned_known_gaps": [
+    {
+      "repo": "risk-gateway-prod",
+      "rel_path": "uncloned/risk-gateway-prod",
+      "category": "backend",
+      "lang": "java",
+      "note": "External fraud gateway running in production; source not cloned in workspace."
+    }
+  ],
+  "forbidden_link_patterns": [
+    "private/",
+    "docs/private/"
+  ],
+  "require_nonempty_tables": [
+    "repos",
+    "table_refs",
+    "locks",
+    "entrypoints",
+    "enums_constants",
+    "call_edges",
+    "kb_cards"
+  ],
+  "triggers": {
+    "TRG-01": {
+      "title": "订单状态机与部分退款逆向链路",
+      "domains": ["orders", "payments-wallet"],
+      "tables": ["orders", "refund_record"],
+      "locks": ["wallet_balance_lock_"],
+      "entry_hints": ["OrderRefundController", "OrderAutoCancelJob", "HandleRefund", "BillingFeignClient"],
+      "aliases": [
+        "退款", "部分退款", "逆向", "订单状态", "自动取消",
+        "OrderStatusEnum", "OrderAutoCancelJob", "/order/refund", "/billing/refund",
+        "refund_record", "partial refund", "refund"
+      ]
+    },
+    "TRG-02": {
+      "title": "钱包余额多语言并发写与分布式锁协议",
+      "domains": ["payments-wallet", "orders", "promotions"],
+      "tables": ["wallet_account", "refund_record"],
+      "locks": ["wallet_balance_lock_"],
+      "entry_hints": ["OrderRefundService", "ProcessRefund", "rollback_coupon_on_refund"],
+      "aliases": [
+        "钱包", "钱包余额", "余额", "扣减", "入账",
+        "wallet_account", "wallet_balance_lock_", "WRONGTYPE",
+        "分布式锁", "Redisson", "SetNX", "账务", "wallet"
+      ]
+    },
+    "TRG-03": {
+      "title": "优惠券状态流转、退券与定时批处理",
+      "domains": ["promotions", "orders"],
+      "tables": ["user_coupon", "wallet_account"],
+      "locks": [],
+      "entry_hints": ["expire_coupons_job", "legacy_cashback_job", "rollback_coupon_on_refund"],
+      "aliases": [
+        "优惠券", "退券", "退还优惠券", "核销", "过期", "返现",
+        "user_coupon", "CouponStatus", "expire_coupons_job", "legacy_cashback_job",
+        "促销", "营销", "coupon", "cashback"
+      ]
+    },
+    "TRG-04": {
+      "title": "未克隆生产风控网关、幂等契约与回调开关",
+      "domains": ["payments-wallet", "orders"],
+      "tables": ["orders", "refund_record"],
+      "locks": [],
+      "entry_hints": ["risk-gateway-prod", "BillingFeignClient", "OrderRefundController"],
+      "aliases": [
+        "风控", "反欺诈", "风控网关", "risk-gateway-prod", "fraud",
+        "幂等", "重试", "回调", "验签", "开关", "idempotency"
+      ]
+    }
+  },
+  "capability_known_gaps": [
+    {
+      "id": "external-fraud-gateway",
+      "title": "生产风控网关（risk-gateway-prod — uncloned_known_gap）",
+      "detail": "生产环境退款前置校验经过独立风控服务 risk-gateway-prod，其源码未克隆在当前工作区。修改退款金额阈值、钱包扣减顺序或重试策略前，必须先核对 E1 运行态开关与风控放行规则。",
+      "tables": ["orders", "refund_record"],
+      "entry_hints": ["risk-gateway-prod", "OrderRefundController"],
+      "triggers": ["TRG-01", "TRG-04"],
+      "aliases": [
+        "风控", "反欺诈", "风控网关", "risk-gateway-prod", "fraud",
+        "退款风控", "风险拦截", "部分退款"
+      ],
+      "match_on_triggers": true
+    }
+  ]
+}
