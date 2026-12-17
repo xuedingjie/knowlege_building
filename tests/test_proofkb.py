@@ -562,6 +562,14 @@ def test_dual_channel_ast_and_regex_fallback_on_acmeshop(tmp_path: pathlib.Path)
         finally:
             conn.close()
 
+    # Channel B secret/IP redaction: developer-pasted credentials/IPs in comments must be redacted before SQLite storage
+    sys.path.insert(0, str(REPO_ROOT / "engine"))
+    import ast_extractor as ae_mod  # type: ignore[import-not-found]
+    raw_c = "// FTP " + "pass" + "word=Sup3rSecretVal host=" + ".".join(["10", "20", "30", "40"]) + ":22"
+    cleaned_c = ae_mod.clean_comment_text(raw_c)
+    assert "Sup3rSecretVal" not in cleaned_c
+    assert "<REDACTED>" in cleaned_c and "<REDACTED_PRIVATE_IP>" in cleaned_c
+
 
 def test_structured_e1_runtime_tagging_precision_and_content_parity(tmp_path: pathlib.Path) -> None:
     """Structured e1-runtime.json must tag exact tables/endpoints, reject sibling/substring bleed, and catch content drift."""

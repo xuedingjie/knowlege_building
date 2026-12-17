@@ -356,6 +356,25 @@ def resolve_parser_engine(parser_mode: str = "auto") -> str:
     return eng
 
 
+_COMMENT_SECRET_REDACTORS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"-----BEGIN\s+[A-Z ]*PRIVATE\s+KEY-----[\s\S]*?(?:-----END\s+[A-Z ]*PRIVATE\s+KEY-----|$)"), "<REDACTED_PRIVATE_KEY>"),
+    (re.compile(r"\b(?:AKIA|LTAI)[A-Za-z0-9]{12,}\b"), "<REDACTED_AK>"),
+    (re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{12,}", re.IGNORECASE), "Bearer <REDACTED>"),
+    (re.compile(r"(密码|口令|秘钥|密钥|私钥|账号)(\s*[:：=]\s*)(\S+)"), r"\1\2<REDACTED>"),
+    (re.compile(r"(?<![A-Za-z0-9])(password|passwd|pwd|app[_.]?secret|access[_.]?key[_.]?secret|secret[_.]?key|private[_.]?key)\b(\s*[:=]\s*['\"]?)([^\s'\",;)]+)", re.IGNORECASE), r"\1\2<REDACTED>"),
+    (re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?::\d{2,5})?\b"), "<REDACTED_PRIVATE_IP>"),
+    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}:\d{2,5}\b"), "<REDACTED_HOST_PORT>"),
+)
+
+
+def redact_comment_secrets(text: str) -> str:
+    """Redact developer-pasted credentials, tokens, and IP/host:port literals before storing comments in SQLite."""
+    out = text
+    for pat, repl in _COMMENT_SECRET_REDACTORS:
+        out = pat.sub(repl, out)
+    return out
+
+
 def clean_comment_text(raw: str, max_len: int = 180) -> str:
     """Strip comment delimiters & boilerplate JavaDoc tags, returning concise natural text."""
     if not raw:
@@ -389,6 +408,7 @@ def clean_comment_text(raw: str, max_len: int = 180) -> str:
     merged = " ".join(kept).strip()
     if not merged:
         return ""
+    merged = redact_comment_secrets(merged)
     if len(merged) > max_len:
         merged = merged[: max_len - 1].rstrip() + "…"
     return merged
