@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "observed_at": "2026-01-01",
+  "source": "E1 read-only production runtime snapshot (scheduler, config center, read-only DB, logs)",
+  "items": [
+    {
+      "id": "E1-EX-01",
+      "resource_type": "job",
+      "name": "ExampleActiveCleanupJob",
+      "status": "RUNNING",
+      "repo": "example-service",
+      "cluster": "prod-scheduler",
+      "triggers": ["TRG-01"],
+      "observed_at": "2026-01-01",
+      "evidence": "Replace with verified read-only E1 observation (never store secrets, tokens, PII, or private IPs)",
+      "action_hint": "Verify idempotency before changing tables mutated by this job",
+      "match_aliases": []
+    }
+  ]
+}

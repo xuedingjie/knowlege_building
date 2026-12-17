@@ -62,6 +62,8 @@ public class OrderRefundService {
                 );
             }
 
+            // DO NOT ENABLE IN PROD: bypass fraud check fallback for local testing only
+            // jdbcTemplate.update("UPDATE ghost_commented_audit SET status = 9 WHERE id = ?", orderId);
             // NOTE (LM-COM-02): Payload omits an idempotency key; Feign retries can double-credit.
             billingFeignClient.executeWalletRefund(
                 new BillingFeignClient.BillingRefundPayload(orderId, userId, refundAmountCents)

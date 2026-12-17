@@ -4,7 +4,7 @@
 
 **面向 AI 原生工程团队的渐进式、`origin/master` 纯净、证据驱动工程知识库与爆炸半径引擎。**
 
-零向量数据库、零常驻服务、零第三方 `pip` 运行时依赖（纯 Python 3 标准库 + SQLite FTS5）。
+零向量数据库、零常驻服务、零强制 `pip` 运行时依赖（默认纯 Python 3 标准库 + SQLite FTS5，可选装 **双通道 Tree-sitter AST** 引擎并支持零依赖自动降级）。
 
 ---
 
@@ -15,9 +15,9 @@
 | 维度 | 传统 Wiki（Confluence / Notion / 巨型 MD） | 普通向量 RAG | **ProofKB** |
 | --- | --- | --- | --- |
 | **事实来源** | 几个月前人工撰写的口述文档 | 对过期文档或脏分支做切片向量化 | **`origin/master` 纯净 `git archive`** 内存直扫 + 提交 SHA 锚定 |
-| **跨仓爆炸半径** | 全靠老员工口口相传 | 语义相似度漏掉精确写表与跨服务调用边 | **确定性 SQLite 事实图谱**（`table_refs`、`locks`、`entrypoints`、`enums_constants`、`call_edges`） |
+| **跨仓爆炸半径** | 全靠老员工口口相传 | 语义相似度漏掉精确写表与跨服务调用边 | **双通道 AST + 确定性 SQLite 事实图谱**（`table_refs`、`locks`、`entrypoints`、`enums_constants`、`call_edges`，独立保留 `doc_comment` 与非可执行 `comment_signals`） |
 | **跨语言锁隐患** | 等到线上报错才暴露 | 切片把加锁调用点打散在不同文档块 | **自动检测 `WRONGTYPE` 锁冲突**（如 Java Redisson Hash 撞 Go `SetNX` String） |
-| **在跑 vs 休眠分诊（`E1 ≠ E2`）** | 把文档里所有任务都当在跑 | 把已停运死代码检索出来误导设计 | **显式 E1 生产活度分诊**（`[E1 RUNNING]` vs `[E1 STOPPED]`）+ `known_gap` 注册表 |
+| **在跑 vs 休眠分诊（`E1 ≠ E2`）** | 把文档里所有任务都当在跑 | 把已停运死代码检索出来误导设计 | **结构化 SQLite `e1_runtime` 表（`04-impact/e1-runtime.json`）** 自动打标 `[E1 RUNNING]` / `[E1 STOPPED]` / `[E1 DORMANT]` / `[E1 RISK_ON]` + `known_gap` 注册表 |
 | **AI 上下文效率** | 动辄塞进数千行文档导致注意力腐烂 | Top-K 碎片拼接，漏掉关键守卫条件 | **`L0 → L1 → L2 → L3` 原子卡片（`<= 260` 行）**，按触发器 `TRG-XX` 精准路由 |
 | **运维与接入成本** | 人工维护成本高、难以门禁化 | 向量库 + Embedding API + 同步常驻进程 | **单个本地 SQLite 文件**，纯 Python 标准库，秒级接入 CI 门禁 |
 
@@ -83,6 +83,8 @@ python engine/build_proofcore.py --config docs/kb/kb.config.json
 ```
 
 > ProofCore 默认仅通过 `git -C <repo> archive --format=tar <default_ref>` 将主分支代码流式读入内存，**绝不**执行 `git checkout` 或改动工作区，也绝不把未合并的特性分支污染进权威事实库。
+>
+> **可选双通道 Tree-sitter AST 升级**（`pip install tree-sitter tree-sitter-language-pack`）：安装后默认 `--parser auto` 自动启用双通道 AST——通道 A 精准剔除注释死代码与过时谎言注释，杜绝写表/锁/路由误报；通道 B 独立保留枚举与入口的 `doc_comment` 业务含义，并将“线上一定要关闭”/被注释验签守卫/有效 TODO 存入非可执行表 `comment_signals`。未安装依赖时自动无感降级为纯标准库 `--parser regex`。
 
 ### 第 3 步：使用 AI Agent 提示词套件完成冷启动、红蓝对抗与盲测回放
 
@@ -113,11 +115,11 @@ python engine/kb.py --config docs/kb/kb.config.json validate --cards-only --stri
 
 | 命令 | 作用 |
 | --- | --- |
-| `engine/build_proofcore.py --config <cfg>` | 全量扫描 `origin/master` 多仓事实 + 索引 KB 卡片至 SQLite FTS5 |
-| `engine/build_proofcore.py --config <cfg> --cards-only` | 仅本地秒级重索引 Markdown 卡片到已有 SQLite（< 1s） |
+| `engine/build_proofcore.py --config <cfg> [--parser auto\|tree-sitter\|regex]` | 全量扫描 `origin/master` 多仓事实（双通道 AST 或零依赖降级）+ 索引 KB 卡片与 `e1_runtime` |
+| `engine/build_proofcore.py --config <cfg> --cards-only` | 仅本地秒级重索引 Markdown 卡片与 `e1-runtime.json` 到已有 SQLite（< 1s） |
 | `engine/kb.py init --target <dir> --code-root <repos>` | 初始化公司知识库骨架与 AI Agent Skill |
 | `engine/kb.py --config <cfg> prd-check "<需求描述>"` | 新需求一键排雷：输出命中触发器、共享表写手、锁冲突、`call_edges`、雷区、E1 活度与盲区 |
-| `engine/kb.py --config <cfg> explore "<主题>" --depth l1\|l2\|l3` | 按层级渐进检索知识卡片与 ProofCore 源码事实 |
+| `engine/kb.py --config <cfg> explore "<主题>" --depth l1\|l2\|l3\|all` | 按层级渐进检索知识卡片与 ProofCore 源码事实 |
 | `engine/kb.py --config <cfg> impact --table\|--lock\|--enum\|--trigger\|--repo\|--endpoint <目标>` | 按表名、锁前缀、枚举、触发器、仓库或接口反查跨仓爆炸半径 |
 | `engine/kb.py --config <cfg> validate --strict-size [--cards-only]` | 执行严格校验门禁（结构、链接、锚点、孤儿卡、行数、触发器一致、`WRONGTYPE` 覆盖） |
 | `engine/kb.py --config <cfg> freshness --strict` | 对比卡片锚定 SHA 与当前 `origin/master`，发现过期文档 |
@@ -128,9 +130,10 @@ python engine/kb.py --config docs/kb/kb.config.json validate --cards-only --stri
 
 ```text
 proofkb/
-├── engine/                       # 零依赖 Python 3 标准库引擎与 SQLite FTS5 索引器
+├── engine/                       # 双通道 AST（可选 Tree-sitter）+ 零依赖标准库与 SQLite FTS5 引擎
+│   ├── ast_extractor.py          # 双通道 AST 注释掩码 + 附着文档注释索引 + comment_signals
 │   ├── config_loader.py          # kb.config.json 加载器与零配置域推断
-│   ├── build_proofcore.py        # 只读 git archive 多语言扫描器与卡片索引器
+│   ├── build_proofcore.py        # 只读 git archive 多语言扫描器、E1 与卡片索引器
 │   └── kb.py                     # CLI 入口：init / prd-check / explore / impact / validate / freshness
 ├── templates/                    # 可直接复用的 L0-L3 卡片模板与 kb.config.example.json
 ├── agent-kit/                    # 通用 AI 编程代理 Skill 与 4 阶段冷启动/维护提示词

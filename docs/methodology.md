@@ -47,17 +47,19 @@ ProofCore avoids this completely:
 - It **never** calls `git checkout`, **never** alters working trees, and records workspace divergence (`diverged = true`) separately from the clean baseline.
 - For non-git sandboxes or quick demos (such as [AcmeShop](../examples/acmeshop/README.md)), `--scan-working-tree` provides an explicit opt-in fallback.
 
-### The 7 Deterministic Fact Tables
+### The 9 Deterministic Fact Tables
 
-ProofCore parses polyglot codebases (Java, Go, PHP, Python, TypeScript/JavaScript/Vue, XML, SQL, Lua) with zero third-party pip dependencies and populates seven queryable SQLite tables:
+ProofCore parses polyglot codebases (Java, Go, PHP, Python, TypeScript/JavaScript/Vue, XML, SQL, Lua) using Dual-Channel Tree-sitter AST (with an automatic zero-dependency Python stdlib fallback) and populates nine queryable SQLite tables:
 
 1. `repos` — Scanned repositories, active status, commit SHA, date, language, and explicit `uncloned_known_gap` services.
 2. `table_refs` — Every SQL and ORM `SELECT` / `INSERT` / `UPDATE` / `DELETE` / entity binding per repo and file/line.
 3. `locks` — Distributed lock keys and protocols (`redisson_hash`, `redis_string_setnx`, `redis_lua`, `db_for_update`), powering automatic cross-language **`WRONGTYPE`** detection.
-4. `entrypoints` — Spring HTTP controllers, Go Gin/net-http routes, PHP routes/actions, Python CLI scripts, `@XxlJob` / `@Scheduled` / Go cron jobs, MQ listeners, and frontend API calls.
-5. `enums_constants` — Canonical status/type codes extracted across Java enums, Go `const (...)` blocks, PHP constants, and Python `Enum` definitions.
+4. `entrypoints` — Spring HTTP controllers, Go Gin/net-http routes, PHP routes/actions, Python CLI scripts, `@XxlJob` / `@Scheduled` / Go cron jobs, MQ listeners, and frontend API calls (with attached `doc_comment`).
+5. `enums_constants` — Canonical status/type codes extracted across Java enums, Go `const (...)` blocks, PHP constants, and Python `Enum` definitions (with attached `doc_comment`).
 6. `call_edges` — Cross-repo call graph connecting `@FeignClient` imports/routes, frontend-to-backend HTTP paths, MQ producer-to-consumer topics, and internal SDK calls.
-7. `kb_cards` (+ FTS5 index) — Indexed Markdown cards with bilingual (English + CJK bigram) full-text tokenization and commit-SHA pins for `kb.py freshness --strict`.
+7. `comment_signals` — Explicitly non-executable source-comment warnings (`warning_comment`, `commented_guard`, `todo_fixme`) extracted via Channel B without polluting executable fact tables.
+8. `e1_runtime` — Structured E1 production runtime snapshot (`RUNNING`/`ACTIVE`/`STOPPED`/`DORMANT`/`RISK_ON`/etc.) loaded from `04-impact/e1-runtime.json` for deterministic `[E1 ...]` badges.
+9. `kb_cards` (+ FTS5 index) — Indexed Markdown cards with bilingual (English + CJK bigram) full-text tokenization and commit-SHA pins for `kb.py freshness --strict`.
 
 ---
 

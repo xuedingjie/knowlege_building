@@ -10,7 +10,9 @@ working trees or unmerged feature branches).
 An explicit `--scan-working-tree` flag enables direct disk scanning for
 non-git demo or monorepo subdirectories.
 
-Zero external dependencies: Python 3 standard library only.
+Zero external dependencies by default (Python 3 standard library only),
+with optional dual-channel Tree-sitter AST upgrade (`ast_extractor.py`) and
+automatic zero-dependency regex fallback when `tree_sitter` is not installed.
 """
 
 from __future__ import annotations
@@ -36,17 +38,25 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 try:
+    from . import ast_extractor
     from .config_loader import (
         DEFAULT_ACTIVE_SINCE,
+        DEFAULT_E1_RUNTIME_FILE,
         DEFAULT_FE_API_PREFIXES,
         KBConfig,
+        VALID_E1_RESOURCE_TYPES,
+        VALID_E1_STATUSES,
         load_config,
     )
 except ImportError:
+    import ast_extractor  # type: ignore[no-redef]
     from config_loader import (  # type: ignore[no-redef]
         DEFAULT_ACTIVE_SINCE,
+        DEFAULT_E1_RUNTIME_FILE,
         DEFAULT_FE_API_PREFIXES,
         KBConfig,
+        VALID_E1_RESOURCE_TYPES,
+        VALID_E1_STATUSES,
         load_config,
     )
 
@@ -2148,11 +2158,16 @@ def _extract_entrypoints_from_file(
     scan_fe: bool = False,
     fe_prefix_tokens: Sequence[str] = DEFAULT_FE_API_PREFIXES,
     fe_api_regex: Optional[re.Pattern[str]] = None,
-) -> List[Tuple[str, str, int, str, str, str]]:
-    out: List[Tuple[str, str, int, str, str, str]] = []
+    doc_index: Optional[ast_extractor.DocCommentIndex] = None,
+) -> List[Tuple[str, str, int, str, str, str, str]]:
+    out: List[Tuple[str, str, int, str, str, str, str]] = []
     n_lines = len(lines)
     fconsts = file_consts or {}
     rconsts = repo_consts or {}
+
+    def add_ep(line_no: int, kind: str, name: str, snippet: str) -> None:
+        doc = doc_index.get_for_line(line_no) if doc_index is not None else ""
+        out.append((repo, rel_file, line_no, kind, name, snippet, doc))
 
     if ext == ".java":
         full_text = "\n".join(lines)
@@ -2184,7 +2199,7 @@ def _extract_entrypoints_from_file(
                 joined = line if ")" in line[line.find("@XxlJob") :] else " ".join(lines[idx : min(n_lines, idx + 4)])
                 m = RE_XXL_JOB.search(joined)
                 if m:
-                    out.append((repo, rel_file, line_no, "xxl_job", m.group(1), _clean_snippet(line)))
+                    add_ep(line_no, "xxl_job", m.group(1), _clean_snippet(line))
             elif "@Scheduled" in line:
                 joined = line if ")" in line[line.find("@Scheduled") :] else " ".join(lines[idx : min(n_lines, idx + 4)])
                 m = RE_SCHEDULED.search(joined)
@@ -2195,28 +2210,28 @@ def _extract_entrypoints_from_file(
                         if mm:
                             method_name = mm.group(1)
                             break
-                    out.append((repo, rel_file, line_no, "scheduled", f"{method_name}({m.group(1).strip()[:60]})", _clean_snippet(line)))
+                    add_ep(line_no, "scheduled", f"{method_name}({m.group(1).strip()[:60]})", _clean_snippet(line))
             elif "@KafkaListener" in line:
                 m = RE_KAFKA_LISTENER.search(line)
                 if m:
                     ann_arg = grab_ann_args(idx, m.end() - 1)
                     topic_desc = _extract_mq_topic_from_ann(ann_arg, fconsts, rconsts)
                     if topic_desc:
-                        out.append((repo, rel_file, line_no, "kafka_listener", topic_desc, _clean_snippet(ann_arg)))
+                        add_ep(line_no, "kafka_listener", topic_desc, _clean_snippet(ann_arg))
             elif "@RocketMQMessageListener" in line:
                 m = RE_ROCKETMQ_LISTENER.search(line)
                 if m:
                     ann_arg = grab_ann_args(idx, m.end() - 1)
                     topic_desc = _extract_mq_topic_from_ann(ann_arg, fconsts, rconsts)
                     if topic_desc:
-                        out.append((repo, rel_file, line_no, "rocketmq_listener", topic_desc, _clean_snippet(ann_arg)))
+                        add_ep(line_no, "rocketmq_listener", topic_desc, _clean_snippet(ann_arg))
             elif "@RabbitListener" in line:
                 m = RE_RABBITMQ_LISTENER.search(line)
                 if m:
                     ann_arg = grab_ann_args(idx, m.end() - 1)
                     topic_desc = _extract_mq_topic_from_ann(ann_arg, fconsts, rconsts)
                     if topic_desc:
-                        out.append((repo, rel_file, line_no, "rabbitmq_listener", topic_desc, _clean_snippet(ann_arg)))
+                        add_ep(line_no, "rabbitmq_listener", topic_desc, _clean_snippet(ann_arg))
             elif "Mapping" in line and "@" in line:
                 m = RE_SPRING_METHOD_MAP.search(line)
                 if m:
@@ -2238,7 +2253,7 @@ def _extract_entrypoints_from_file(
                         if not full_path.startswith("/"):
                             full_path = "/" + full_path
                         ep_kind = "feign_client" if is_feign_file else "http_api"
-                        out.append((repo, rel_file, line_no, ep_kind, f"{verb} {full_path}", _clean_snippet(line)))
+                        add_ep(line_no, ep_kind, f"{verb} {full_path}", _clean_snippet(line))
 
     elif ext == ".go":
         var_groups: Dict[str, str] = {}
@@ -2265,23 +2280,23 @@ def _extract_entrypoints_from_file(
                     full_p = f"{grp_pref}/{p.lstrip('/')}" if (grp_pref and not p.startswith(grp_pref)) else p
                     if not full_p.startswith("/"):
                         full_p = "/" + full_p
-                    out.append((repo, rel_file, line_no, "go_http", f"{verb} {full_p}", _clean_snippet(line)))
+                    add_ep(line_no, "go_http", f"{verb} {full_p}", _clean_snippet(line))
             elif "HandleFunc(" in line:
                 mh = RE_GO_HTTP_HANDLE.search(line)
                 if mh:
-                    out.append((repo, rel_file, line_no, "go_http", f"ANY {mh.group(1)}", _clean_snippet(line)))
+                    add_ep(line_no, "go_http", f"ANY {mh.group(1)}", _clean_snippet(line))
             if "Use:" in line and "cobra" in "\n".join(lines[max(0, idx - 3) : idx + 2]):
                 mc = RE_GO_COBRA_USE.search(line)
                 if mc:
-                    out.append((repo, rel_file, line_no, "go_cli_cmd", mc.group(1), _clean_snippet(line)))
+                    add_ep(line_no, "go_cli_cmd", mc.group(1), _clean_snippet(line))
             if ".AddFunc(" in line:
                 mcr = RE_GO_CRON.search(line)
                 if mcr:
-                    out.append((repo, rel_file, line_no, "go_cron", f"{mcr.group(1)} -> {mcr.group(2).strip()[:60]}", _clean_snippet(line)))
+                    add_ep(line_no, "go_cron", f"{mcr.group(1)} -> {mcr.group(2).strip()[:60]}", _clean_snippet(line))
             elif ".Do(" in line and (".Every(" in line or ".Cron(" in line):
                 mgc = RE_GO_GOCRON.search(line)
                 if mgc:
-                    out.append((repo, rel_file, line_no, "go_cron", mgc.group(1), _clean_snippet(line)))
+                    add_ep(line_no, "go_cron", mgc.group(1), _clean_snippet(line))
 
     elif ext == ".php":
         rel_posix = rel_file.replace("\\", "/")
@@ -2318,21 +2333,21 @@ def _extract_entrypoints_from_file(
                             if p
                         ]
                         norm_route = "/" + re.sub(r"/+", "/", "/".join(parts)) if parts else "/"
-                    out.append((repo, rel_file, line_no, "php_route", f"{mr.group(1).upper()} {norm_route}", _clean_snippet(line)))
+                    add_ep(line_no, "php_route", f"{mr.group(1).upper()} {norm_route}", _clean_snippet(line))
             elif "Action(" in line and "function" in line:
                 ma = RE_PHP_ACTION.search(line)
                 if ma:
-                    out.append((repo, rel_file, line_no, "php_action", f"{ctrl}::{ma.group(1)}Action", _clean_snippet(line)))
+                    add_ep(line_no, "php_action", f"{ctrl}::{ma.group(1)}Action", _clean_snippet(line))
             elif is_php_controller and "public function " in line:
                 mc_fn = RE_PHP_CTRL_METHOD.search(line)
                 if mc_fn:
                     mname = mc_fn.group(1)
                     if not mname.startswith("__") and not mname.endswith("Action") and mname.lower() not in PHP_CTRL_SKIP_METHODS:
-                        out.append((repo, rel_file, line_no, "php_controller", f"{ctrl}::{mname}", _clean_snippet(line)))
+                        add_ep(line_no, "php_controller", f"{ctrl}::{mname}", _clean_snippet(line))
             elif "->setName(" in line:
                 mc = RE_PHP_CMD_NAME.search(line)
                 if mc:
-                    out.append((repo, rel_file, line_no, "php_cmd", mc.group(1), _clean_snippet(line)))
+                    add_ep(line_no, "php_cmd", mc.group(1), _clean_snippet(line))
 
             if php_group_stack:
                 no_q = RE_PHP_QUOTED.sub("", line)
@@ -2378,7 +2393,7 @@ def _extract_entrypoints_from_file(
                     full_p = f"{rpref}/{rpath.lstrip('/')}" if (rpref and not rpath.startswith(rpref)) else rpath
                     if not full_p.startswith("/"):
                         full_p = "/" + full_p
-                    out.append((repo, rel_file, line_no, "py_http", f"{verb} {full_p}", _clean_snippet(line)))
+                    add_ep(line_no, "py_http", f"{verb} {full_p}", _clean_snippet(line))
                     found_py_ep = True
                     continue
                 if RE_PY_TASK_DECORATOR.match(line):
@@ -2388,7 +2403,7 @@ def _extract_entrypoints_from_file(
                         if md:
                             tname = md.group(1)
                             break
-                    out.append((repo, rel_file, line_no, "py_task", tname, _clean_snippet(line)))
+                    add_ep(line_no, "py_task", tname, _clean_snippet(line))
                     found_py_ep = True
                     continue
 
@@ -2402,7 +2417,7 @@ def _extract_entrypoints_from_file(
                     line_no = idx + 1
                     snip = _clean_snippet(l)
                     break
-            out.append((repo, rel_file, line_no, "py_script", rel_file, snip))
+            add_ep(line_no, "py_script", rel_file, snip)
 
     elif ext in FRONTEND_EXTS and scan_fe and fe_api_regex is not None:
         seen_urls: Set[str] = set()
@@ -2415,14 +2430,13 @@ def _extract_entrypoints_from_file(
                 continue
             for m in fe_api_regex.finditer(line):
                 u = m.group(1).strip()
-                # Normalize JS template literal `${id}` -> `{var}`
                 u = re.sub(r"\$\{[^}]+\}", "{var}", u)
                 if len(u) < 4 or u in seen_urls:
                     continue
                 if u.startswith(("@/", "http://", "https://")) or RE_FE_STATIC_ASSET.search(u):
                     continue
                 seen_urls.add(u)
-                out.append((repo, rel_file, line_no, "fe_api_call", u[:120], _clean_snippet(line)))
+                add_ep(line_no, "fe_api_call", u[:120], _clean_snippet(line))
 
     return out
 
@@ -2432,8 +2446,9 @@ def _extract_enums_from_file(
     rel_file: str,
     ext: str,
     lines: List[str],
-) -> List[Tuple[str, str, int, str, str, str, str]]:
-    out: List[Tuple[str, str, int, str, str, str, str]] = []
+    doc_index: Optional[ast_extractor.DocCommentIndex] = None,
+) -> List[Tuple[str, str, int, str, str, str, str, str]]:
+    out: List[Tuple[str, str, int, str, str, str, str, str]] = []
 
     if ext == ".java":
         if re.search(r"Exception\.java$", rel_file):
@@ -2455,12 +2470,16 @@ def _extract_enums_from_file(
                 if m:
                     sym = m.group(1)
                     code_val = m.group(2).strip('"')
-                    out.append((repo, rel_file, line_no, current_enum, code_val, sym, _clean_snippet(line)))
+                    doc = doc_index.get_for_line(line_no) if doc_index is not None else ""
+                    if not doc and m.group(3):
+                        doc = m.group(3).strip()[:180]
+                    out.append((repo, rel_file, line_no, current_enum, code_val, sym, _clean_snippet(line), doc))
                     continue
                 ms = RE_JAVA_ENUM_SIMPLE.match(line)
                 if ms:
                     sym = ms.group(1)
-                    out.append((repo, rel_file, line_no, current_enum, "", sym, _clean_snippet(line)))
+                    doc = doc_index.get_for_line(line_no) if doc_index is not None else ""
+                    out.append((repo, rel_file, line_no, current_enum, "", sym, _clean_snippet(line), doc))
 
     elif ext == ".go":
         fname = pathlib.Path(rel_file).name.lower()
@@ -2481,7 +2500,8 @@ def _extract_enums_from_file(
                 m = RE_GO_CONST_ENTRY.match(line)
                 if m:
                     sym, val = m.group(1), m.group(2).strip('"')
-                    out.append((repo, rel_file, line_no, group, val, sym, _clean_snippet(line)))
+                    doc = doc_index.get_for_line(line_no) if doc_index is not None else ""
+                    out.append((repo, rel_file, line_no, group, val, sym, _clean_snippet(line), doc))
 
     elif ext == ".php":
         low_path = rel_file.lower()
@@ -2499,7 +2519,8 @@ def _extract_enums_from_file(
                 sym = m.group(1)
                 val = m.group(2).strip("'\"").strip()
                 if val:
-                    out.append((repo, rel_file, line_no, group, val, sym, _clean_snippet(line)))
+                    doc = doc_index.get_for_line(line_no) if doc_index is not None else ""
+                    out.append((repo, rel_file, line_no, group, val, sym, _clean_snippet(line), doc))
 
     elif ext == ".py":
         current_enum = ""
@@ -2524,7 +2545,8 @@ def _extract_enums_from_file(
                 if m:
                     sym = m.group(1)
                     val = m.group(2).strip("'\"").strip()
-                    out.append((repo, rel_file, line_no, current_enum, val, sym, _clean_snippet(line)))
+                    doc = doc_index.get_for_line(line_no) if doc_index is not None else ""
+                    out.append((repo, rel_file, line_no, current_enum, val, sym, _clean_snippet(line), doc))
 
     return out
 
@@ -2645,6 +2667,7 @@ def scan_single_repo(
     preserve_schema_prefixes: Tuple[str, ...] = tuple(opts.get("preserve_schema_prefixes", []))
     java_package_prefixes: Tuple[str, ...] = tuple(opts.get("java_package_prefixes", []))
     fe_prefix_tokens, fe_api_regex = _compile_fe_api_regex(opts.get("fe_api_prefixes", DEFAULT_FE_API_PREFIXES))
+    parser_engine: str = str(opts.get("parser_engine") or "regex-fallback")
 
     repo = repo_rec["repo"]
     abs_path = repo_rec["abs_path"]
@@ -2653,9 +2676,10 @@ def scan_single_repo(
 
     table_refs: List[Tuple[str, str, int, str, str, str]] = []
     locks: List[Tuple[str, str, int, str, str, str]] = []
-    entrypoints: List[Tuple[str, str, int, str, str, str]] = []
-    deferred_fe_entrypoints: List[Tuple[str, str, int, str, str, str]] = []
-    enums: List[Tuple[str, str, int, str, str, str, str]] = []
+    entrypoints: List[Tuple[str, str, int, str, str, str, str]] = []
+    deferred_fe_entrypoints: List[Tuple[str, str, int, str, str, str, str]] = []
+    enums: List[Tuple[str, str, int, str, str, str, str, str]] = []
+    comment_signals: List[Tuple[str, str, int, str, str, str]] = []
     api_exports: List[Tuple[str, str]] = []
     java_imports: List[Tuple[str, str, int]] = []
     sdk_exports: List[Tuple[str, str]] = []
@@ -2666,18 +2690,21 @@ def scan_single_repo(
     mq_consumers: List[Tuple[str, str, int]] = []
     yml_props: Dict[str, str] = {}
     scanned_files = 0
+    ast_files_parsed = 0
     ext_counts: Dict[str, int] = collections.Counter()
 
     if repo_rec["status"] != "active" or not abs_path or not default_ref:
         return {
             "repo": repo,
             "scanned_files": 0,
+            "ast_files_parsed": 0,
             "detected_lang": repo_rec.get("lang", "other"),
             "detected_category": category,
             "table_refs": table_refs,
             "locks": locks,
             "entrypoints": entrypoints,
             "enums": enums,
+            "comment_signals": comment_signals,
             "api_exports": api_exports,
             "java_imports": java_imports,
             "sdk_exports": sdk_exports,
@@ -2697,7 +2724,7 @@ def scan_single_repo(
     php_fqn_to_table: Dict[str, str] = {}
     lock_candidate_files: List[Tuple[str, str, List[str], Dict[str, str]]] = []
     orm_write_candidate_files: List[Tuple[str, str, str, List[str]]] = []
-    deferred_java_ep_files: List[Tuple[str, List[str], Dict[str, str]]] = []
+    deferred_java_ep_files: List[Tuple[str, List[str], Dict[str, str], ast_extractor.DocCommentIndex]] = []
     is_fe_repo = category == "frontend"
 
     for rel_file, raw in _iter_repo_files(abs_path, default_ref):
@@ -2728,8 +2755,17 @@ def scan_single_repo(
         if b"\x00" in raw[:2048]:
             continue
 
-        text = raw.decode("utf-8", errors="replace")
-        lines = text.splitlines()
+        raw_text = raw.decode("utf-8", errors="replace")
+        dc = ast_extractor.analyze_source_dual_channel(
+            repo, rel_file, ext, raw_text, parser_engine=parser_engine
+        )
+        text = dc.code_only_text
+        lines = dc.code_only_lines
+        doc_idx = dc.doc_index
+        if dc.engine == "tree-sitter":
+            ast_files_parsed += 1
+        if dc.comment_signals:
+            comment_signals.extend(dc.comment_signals)
         ext_counts[ext] += 1
 
         if ext in FRONTEND_EXTS:
@@ -2739,14 +2775,15 @@ def scan_single_repo(
                     _extract_entrypoints_from_file(
                         repo, rel_file, ext, lines,
                         scan_fe=True, fe_prefix_tokens=fe_prefix_tokens, fe_api_regex=fe_api_regex,
+                        doc_index=doc_idx,
                     )
                 )
             else:
-                # Buffer FE calls in case a flat repo turns out to be a frontend project
                 deferred_fe_entrypoints.extend(
                     _extract_entrypoints_from_file(
                         repo, rel_file, ext, lines,
                         scan_fe=True, fe_prefix_tokens=fe_prefix_tokens, fe_api_regex=fe_api_regex,
+                        doc_index=doc_idx,
                     )
                 )
             continue
@@ -2898,17 +2935,18 @@ def scan_single_repo(
             k in text for k in ("@FeignClient", "Mapping(", "@KafkaListener", "@RocketMQMessageListener", "@RabbitListener")
         ):
             fconsts_ep = _collect_file_consts(ext, text)
-            deferred_java_ep_files.append((rel_file, lines, fconsts_ep))
+            deferred_java_ep_files.append((rel_file, lines, fconsts_ep, doc_idx))
         else:
             entrypoints.extend(
                 _extract_entrypoints_from_file(
                     repo, rel_file, ext, lines,
                     scan_fe=is_fe_repo, fe_prefix_tokens=fe_prefix_tokens, fe_api_regex=fe_api_regex,
+                    doc_index=doc_idx,
                 )
             )
 
         if ext in (".java", ".go", ".php", ".py"):
-            enums.extend(_extract_enums_from_file(repo, rel_file, ext, lines))
+            enums.extend(_extract_enums_from_file(repo, rel_file, ext, lines, doc_index=doc_idx))
 
     # Auto-detect frontend flat repos that had zero backend source files
     backend_code_count = sum(ext_counts[e] for e in (".java", ".go", ".php", ".py"))
@@ -2973,10 +3011,10 @@ def scan_single_repo(
         )
 
     # Pass 2c: Extract deferred Java entrypoints (Feign / Spring PREFIX / MQ listeners)
-    for rel_file, lines, fconsts_ep in deferred_java_ep_files:
+    for rel_file, lines, fconsts_ep, doc_idx in deferred_java_ep_files:
         rf = _resolve_fconsts(fconsts_ep)
         eps = _extract_entrypoints_from_file(
-            repo, rel_file, ".java", lines, file_consts=rf, repo_consts=repo_consts
+            repo, rel_file, ".java", lines, file_consts=rf, repo_consts=repo_consts, doc_index=doc_idx
         )
         entrypoints.extend(eps)
         for ep in eps:
@@ -3006,12 +3044,14 @@ def scan_single_repo(
     return {
         "repo": repo,
         "scanned_files": scanned_files,
+        "ast_files_parsed": ast_files_parsed,
         "detected_lang": detected_lang,
         "detected_category": detected_category,
         "table_refs": table_refs,
         "locks": locks,
         "entrypoints": entrypoints,
         "enums": enums,
+        "comment_signals": comment_signals,
         "api_exports": api_exports,
         "java_imports": java_imports,
         "sdk_exports": sdk_exports,
@@ -3239,7 +3279,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
             line_no INTEGER,
             kind TEXT,
             name TEXT,
-            snippet TEXT
+            snippet TEXT,
+            doc_comment TEXT DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS enums_constants (
@@ -3250,7 +3291,32 @@ def init_schema(conn: sqlite3.Connection) -> None:
             group_name TEXT,
             code_val TEXT,
             symbol TEXT,
+            snippet TEXT,
+            doc_comment TEXT DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS comment_signals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            repo TEXT,
+            file_path TEXT,
+            line_no INTEGER,
+            signal_kind TEXT,
+            symbol_hint TEXT,
             snippet TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS e1_runtime (
+            id TEXT PRIMARY KEY,
+            resource_type TEXT NOT NULL,
+            name TEXT NOT NULL,
+            status TEXT NOT NULL,
+            repo TEXT DEFAULT '',
+            cluster TEXT DEFAULT '',
+            triggers_json TEXT DEFAULT '[]',
+            observed_at TEXT DEFAULT '',
+            evidence TEXT DEFAULT '',
+            action_hint TEXT DEFAULT '',
+            match_aliases_json TEXT DEFAULT '[]'
         );
 
         CREATE TABLE IF NOT EXISTS call_edges (
@@ -3301,11 +3367,21 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_entrypoints_repo ON entrypoints(repo);
         CREATE INDEX IF NOT EXISTS idx_entrypoints_name ON entrypoints(name);
         CREATE INDEX IF NOT EXISTS idx_enums_group ON enums_constants(group_name);
+        CREATE INDEX IF NOT EXISTS idx_comment_signals_repo ON comment_signals(repo);
+        CREATE INDEX IF NOT EXISTS idx_comment_signals_kind ON comment_signals(signal_kind);
+        CREATE INDEX IF NOT EXISTS idx_e1_runtime_type ON e1_runtime(resource_type);
+        CREATE INDEX IF NOT EXISTS idx_e1_runtime_name ON e1_runtime(name);
+        CREATE INDEX IF NOT EXISTS idx_e1_runtime_repo ON e1_runtime(repo);
+        CREATE INDEX IF NOT EXISTS idx_e1_runtime_status ON e1_runtime(status);
         CREATE INDEX IF NOT EXISTS idx_call_edges_caller ON call_edges(caller_repo);
         CREATE INDEX IF NOT EXISTS idx_call_edges_target ON call_edges(target_repo);
         CREATE INDEX IF NOT EXISTS idx_call_edges_kind ON call_edges(edge_kind);
         """
     )
+    for tbl in ("entrypoints", "enums_constants"):
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+        if "doc_comment" not in cols:
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN doc_comment TEXT DEFAULT ''")
 
 
 def discover_kb_markdown_files(
@@ -3601,6 +3677,72 @@ def _extra_skip_dirs(kb_root: pathlib.Path, out_dir: pathlib.Path) -> List[str]:
     return []
 
 
+def index_e1_runtime(
+    conn: sqlite3.Connection,
+    kb_root: pathlib.Path,
+    e1_runtime_file: str = DEFAULT_E1_RUNTIME_FILE,
+) -> int:
+    """
+    Load structured E1 production runtime snapshot (`04-impact/e1-runtime.json` or configured path)
+    into SQLite `e1_runtime` table. Returns indexed row count (0 if file absent).
+    """
+    conn.execute("DELETE FROM e1_runtime")
+    e1_path = pathlib.Path(e1_runtime_file)
+    if not e1_path.is_absolute():
+        e1_path = kb_root / e1_path
+    if not e1_path.exists():
+        return 0
+    raw = json.loads(e1_path.read_text(encoding="utf-8"))
+    items = raw.get("items") if isinstance(raw, dict) else None
+    if not isinstance(items, list):
+        return 0
+    rows: List[Tuple[str, str, str, str, str, str, str, str, str, str, str]] = []
+    seen_ids: Set[str] = set()
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        eid = str(it.get("id") or "").strip()
+        rtype = str(it.get("resource_type") or "").strip().lower()
+        name = str(it.get("name") or "").strip()
+        status = str(it.get("status") or "").strip().upper()
+        if not eid or not rtype or not name or not status or eid in seen_ids:
+            continue
+        seen_ids.add(eid)
+        repo = str(it.get("repo") or "").strip()
+        cluster = str(it.get("cluster") or "").strip()
+        triggers = [str(x).strip().upper() for x in _as_list(it.get("triggers")) if str(x).strip()]
+        observed_at = str(it.get("observed_at") or raw.get("observed_at") or "").strip()
+        evidence = str(it.get("evidence") or "").strip()
+        action_hint = str(it.get("action_hint") or "").strip()
+        aliases = [str(x).strip() for x in _as_list(it.get("match_aliases")) if str(x).strip()]
+        rows.append(
+            (
+                eid,
+                rtype,
+                name,
+                status,
+                repo,
+                cluster,
+                json.dumps(triggers, ensure_ascii=False),
+                observed_at,
+                evidence,
+                action_hint,
+                json.dumps(aliases, ensure_ascii=False),
+            )
+        )
+    if rows:
+        conn.executemany(
+            """
+            INSERT INTO e1_runtime (
+                id, resource_type, name, status, repo, cluster,
+                triggers_json, observed_at, evidence, action_hint, match_aliases_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+    return len(rows)
+
+
 def build_all(
     kb_root: Optional[pathlib.Path] = None,
     code_root: Optional[pathlib.Path] = None,
@@ -3611,6 +3753,7 @@ def build_all(
     workers: int = 4,
     scan_working_tree: bool = False,
     quiet: bool = False,
+    parser_mode: str = "auto",
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     cfg = config or load_config(kb_root=kb_root, code_root=code_root, out_dir=out_dir)
@@ -3629,9 +3772,11 @@ def build_all(
         conn = sqlite3.connect(str(db_path))
         init_schema(conn)
         card_count = index_kb_cards(conn, eff_kb_root, extra_skip_dirs=skip_dirs)
+        e1_count = index_e1_runtime(conn, eff_kb_root, cfg.e1_runtime_file)
         now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('cards_indexed_at', ?)", (now_iso,))
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('kb_cards_count', ?)", (str(card_count),))
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('e1_runtime_count', ?)", (str(e1_count),))
         conn.commit()
         freshness = compute_freshness(conn, eff_code_root)
         conn.close()
@@ -3640,15 +3785,19 @@ def build_all(
         stats = {
             "mode": "cards-only",
             "kb_cards": card_count,
+            "e1_runtime": e1_count,
             "freshness_summary": freshness["summary"],
             "elapsed_seconds": elapsed,
             "db_path": str(db_path),
         }
         if not quiet:
-            print(f"[ProofCore --cards-only] Indexed {card_count} KB cards in {elapsed}s -> {db_path}")
+            print(
+                f"[ProofCore --cards-only] Indexed {card_count} KB cards + {e1_count} E1 items in {elapsed}s -> {db_path}"
+            )
         return stats
 
-    # Full build: discover repos and scan active ones
+    # Full build: resolve parser engine once in main process (pre-warms Tree-sitter grammars safely)
+    resolved_engine = ast_extractor.resolve_parser_engine(parser_mode)
     if not eff_code_root.exists():
         print(
             f"[ProofCore WARN] code_root does not exist: {eff_code_root} "
@@ -3674,7 +3823,7 @@ def build_all(
                 file=sys.stderr,
             )
     active_recs = [r for r in repo_records if r["status"] == "active"]
-    scan_opts = cfg.to_scan_options(scan_working_tree=scan_working_tree)
+    scan_opts = cfg.to_scan_options(scan_working_tree=scan_working_tree, parser_engine=resolved_engine)
 
     scan_results: Dict[str, Dict[str, Any]] = {}
     max_workers = max(1, min(workers, len(active_recs) or 1))
@@ -3700,7 +3849,9 @@ def build_all(
     total_locks = 0
     total_entrypoints = 0
     total_enums = 0
+    total_comment_signals = 0
     total_files_scanned = 0
+    total_ast_files = 0
 
     catalog_entries: List[Dict[str, Any]] = []
     for rec in repo_records:
@@ -3712,6 +3863,7 @@ def build_all(
             if res.get("detected_category"):
                 rec["category"] = res["detected_category"]
             total_files_scanned += res["scanned_files"]
+            total_ast_files += int(res.get("ast_files_parsed") or 0)
             if res["table_refs"]:
                 conn.executemany(
                     "INSERT INTO table_refs (repo, file_path, line_no, table_name, access_mode, snippet) VALUES (?, ?, ?, ?, ?, ?)",
@@ -3726,16 +3878,22 @@ def build_all(
                 total_locks += len(res["locks"])
             if res["entrypoints"]:
                 conn.executemany(
-                    "INSERT INTO entrypoints (repo, file_path, line_no, kind, name, snippet) VALUES (?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO entrypoints (repo, file_path, line_no, kind, name, snippet, doc_comment) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     res["entrypoints"],
                 )
                 total_entrypoints += len(res["entrypoints"])
             if res["enums"]:
                 conn.executemany(
-                    "INSERT INTO enums_constants (repo, file_path, line_no, group_name, code_val, symbol, snippet) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO enums_constants (repo, file_path, line_no, group_name, code_val, symbol, snippet, doc_comment) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     res["enums"],
                 )
                 total_enums += len(res["enums"])
+            if res.get("comment_signals"):
+                conn.executemany(
+                    "INSERT INTO comment_signals (repo, file_path, line_no, signal_kind, symbol_hint, snippet) VALUES (?, ?, ?, ?, ?, ?)",
+                    res["comment_signals"],
+                )
+                total_comment_signals += len(res["comment_signals"])
 
         conn.execute(
             """
@@ -3782,6 +3940,7 @@ def build_all(
     total_call_edges = len(call_edges)
 
     card_count = index_kb_cards(conn, eff_kb_root, extra_skip_dirs=skip_dirs)
+    e1_count = index_e1_runtime(conn, eff_kb_root, cfg.e1_runtime_file)
     now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     meta_pairs = [
         ("project_name", cfg.project_name),
@@ -3789,6 +3948,8 @@ def build_all(
         ("cards_indexed_at", now_iso),
         ("active_since", eff_active_since),
         ("scan_mode", "working_tree" if scan_working_tree else "git_archive"),
+        ("parser_engine", resolved_engine),
+        ("ast_files_parsed", str(total_ast_files)),
         ("code_root", str(eff_code_root)),
         ("repos_total", str(len(repo_records))),
         ("repos_active", str(len(active_recs))),
@@ -3799,6 +3960,8 @@ def build_all(
         ("locks_count", str(total_locks)),
         ("entrypoints_count", str(total_entrypoints)),
         ("enums_count", str(total_enums)),
+        ("comment_signals_count", str(total_comment_signals)),
+        ("e1_runtime_count", str(e1_count)),
         ("call_edges_count", str(total_call_edges)),
         ("kb_cards_count", str(card_count)),
     ]
@@ -3823,6 +3986,8 @@ def build_all(
         "active_since": eff_active_since,
         "scan_mode": "working_tree" if scan_working_tree else "git_archive",
         "summary": {
+            "parser_engine": resolved_engine,
+            "ast_files_parsed": total_ast_files,
             "total": len(repo_records),
             "active": len(active_recs),
             "dormant": sum(1 for r in repo_records if r["status"] == "dormant"),
@@ -3834,6 +3999,8 @@ def build_all(
             "locks": total_locks,
             "entrypoints": total_entrypoints,
             "enums_constants": total_enums,
+            "comment_signals": total_comment_signals,
+            "e1_runtime": e1_count,
             "call_edges": total_call_edges,
             "kb_cards": card_count,
             "elapsed_seconds": elapsed,
@@ -3853,10 +4020,11 @@ def build_all(
     }
     if not quiet:
         print(
-            f"[ProofCore] Built ({cfg.project_name}) in {elapsed}s | repos={stats['total']} "
+            f"[ProofCore:{resolved_engine}] Built ({cfg.project_name}) in {elapsed}s | repos={stats['total']} "
             f"(active={stats['active']}, dormant={stats['dormant']}, gap={stats['uncloned_known_gap']}, diverged={stats['diverged_from_master']}) | "
-            f"files={stats['scanned_files']} | table_refs={stats['table_refs']} | locks={stats['locks']} | "
-            f"entrypoints={stats['entrypoints']} | call_edges={stats['call_edges']} | enums={stats['enums_constants']} | kb_cards={stats['kb_cards']}"
+            f"files={stats['scanned_files']} (ast={stats['ast_files_parsed']}) | table_refs={stats['table_refs']} | locks={stats['locks']} | "
+            f"entrypoints={stats['entrypoints']} | call_edges={stats['call_edges']} | enums={stats['enums_constants']} | "
+            f"comment_signals={stats['comment_signals']} | e1_runtime={stats['e1_runtime']} | kb_cards={stats['kb_cards']}"
         )
     return stats
 
@@ -3869,9 +4037,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--kb-root", type=pathlib.Path, default=None, help="Path to KB root directory.")
     parser.add_argument("--code-root", type=pathlib.Path, default=None, help="Path to source repositories root.")
     parser.add_argument("--out-dir", type=pathlib.Path, default=None, help="Output directory (defaults to config out_dir or <kb-root>/_proofcore).")
-    parser.add_argument("--cards-only", action="store_true", help="Rebuild only kb_cards + freshness.json.")
+    parser.add_argument("--cards-only", action="store_true", help="Rebuild only kb_cards + e1_runtime + freshness.json.")
     parser.add_argument("--active-since", default=None, help="Commit date threshold YYYY-MM-DD (defaults to config active_since).")
     parser.add_argument("--workers", type=int, default=min(6, os.cpu_count() or 4), help="Parallel worker processes.")
+    parser.add_argument(
+        "--parser",
+        choices=["auto", "tree-sitter", "regex"],
+        default="auto",
+        help="Source parser backend: auto (tree-sitter if installed, else regex), tree-sitter (strict), or regex (zero-dep fallback).",
+    )
     parser.add_argument(
         "--scan-working-tree",
         action="store_true",
@@ -3896,6 +4070,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         workers=args.workers,
         scan_working_tree=args.scan_working_tree,
         quiet=args.quiet,
+        parser_mode=args.parser,
     )
     return 0
 

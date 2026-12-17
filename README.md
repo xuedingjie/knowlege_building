@@ -4,7 +4,7 @@
 
 **Progressive, `origin/master`-pure, evidence-backed knowledge base & blast-radius engine for AI-native engineering teams.**
 
-Zero vector database. Zero always-on server. Zero `pip` runtime dependencies (pure Python 3 standard library + SQLite FTS5).
+Zero vector database. Zero always-on server. Zero required `pip` runtime dependencies (pure Python 3 standard library + SQLite FTS5 by default, with optional **Dual-Channel Tree-sitter AST** upgrade and automatic zero-dep regex fallback).
 
 ---
 
@@ -15,9 +15,9 @@ When an engineer or AI coding agent reviews a new PRD or writes a technical desi
 | Dimension | Traditional Wiki (Confluence / Notion / Monolithic MD) | Naive Vector RAG | **ProofKB** |
 | --- | --- | --- | --- |
 | **Source of Truth** | Stale human prose written months ago | Chunked embeddings of stale prose or dirty branches | **`origin/master`-pure `git archive`** streamed in memory + pinned commit SHAs |
-| **Cross-Repo Blast Radius** | Relies on tribal memory | Semantic similarity misses exact table writers & RPC edges | **Deterministic SQLite fact graph** (`table_refs`, `locks`, `entrypoints`, `enums_constants`, `call_edges`) |
+| **Cross-Repo Blast Radius** | Relies on tribal memory | Semantic similarity misses exact table writers & RPC edges | **Dual-Channel AST + Deterministic SQLite fact graph** (`table_refs`, `locks`, `entrypoints`, `enums_constants`, `call_edges`, plus non-executable `comment_signals` & preserved `doc_comment`) |
 | **Cross-Language Lock Hazards** | Invisible until production outage | Chunks split lock call sites across repos | **Automatic `WRONGTYPE` clash detector** (e.g., Java Redisson Hash vs. Go `SetNX` String) |
-| **Live vs. Dead Code (`E1 ≠ E2`)** | Treats every documented job as active | Retrieves dormant code as if it handles live traffic | **Explicit E1 Liveness Triage** (`[E1 RUNNING]` vs. `[E1 STOPPED]`) + `known_gap` registry |
+| **Live vs. Dead Code (`E1 ≠ E2`)** | Treats every documented job as active | Retrieves dormant code as if it handles live traffic | **Structured SQLite `e1_runtime` table (`04-impact/e1-runtime.json`)** auto-tagging `[E1 RUNNING]` / `[E1 STOPPED]` / `[E1 DORMANT]` / `[E1 RISK_ON]` + `known_gap` registry |
 | **AI Context Efficiency** | Dumps thousands of lines, causing context rot | Unpredictable top-k chunk soup | **L0 → L1 → L2 → L3 atomic cards (`<= 260` lines)** routed via deterministic triggers (`TRG-XX`) |
 | **Infrastructure Overhead** | SaaS seat cost + manual curation | Vector DB + embedding API + sync daemon | **Single local SQLite file**, pure Python 3 stdlib, CI-verifiable in seconds |
 
@@ -83,6 +83,8 @@ python engine/build_proofcore.py --config docs/kb/kb.config.json
 ```
 
 > ProofCore reads every Git repo via `git archive --format=tar <default_ref>` streamed into memory. It **never** checks out branches, touches your working tree, or leaks unmerged local edits into the fact index.
+>
+> **Optional Dual-Channel Tree-sitter AST Upgrade** (`pip install tree-sitter tree-sitter-language-pack`): when installed, `--parser auto` (default) strips commented-out dead SQL/locks/routes cleanly from executable facts while preserving attached `doc_comment` semantics on enums/entrypoints and isolating high-risk comments (`DO NOT ENABLE IN PROD`, commented-out auth checks, real TODOs) in a separate non-executable `comment_signals` table. Without `tree-sitter`, ProofCore transparently falls back to `--parser regex` (pure Python stdlib).
 
 ### Step 3: Bootstrap, Red-Team & Replay with Your AI Agent
 
@@ -113,11 +115,11 @@ python engine/kb.py --config docs/kb/kb.config.json validate --cards-only --stri
 
 | Command | Purpose |
 | --- | --- |
-| `engine/build_proofcore.py --config <cfg>` | Full `origin/master` multi-repo scan + KB card FTS5 indexing |
-| `engine/build_proofcore.py --config <cfg> --cards-only` | Fast local re-index of Markdown cards into an existing SQLite DB (< 1s) |
+| `engine/build_proofcore.py --config <cfg> [--parser auto\|tree-sitter\|regex]` | Full `origin/master` multi-repo scan (Dual-Channel AST or zero-dep fallback) + KB cards + `e1_runtime` indexing |
+| `engine/build_proofcore.py --config <cfg> --cards-only` | Fast local re-index of Markdown cards & `e1-runtime.json` into an existing SQLite DB (< 1s) |
 | `engine/kb.py init --target <dir> --code-root <repos>` | Scaffold a new L0–L3 KB and optional AI agent skill |
 | `engine/kb.py --config <cfg> prd-check "<requirement>"` | Screen a PRD for triggers, shared writers, `WRONGTYPE` locks, `call_edges`, landmines, E1 status & known gaps |
-| `engine/kb.py --config <cfg> explore "<topic>" --depth l1\|l2\|l3` | Progressive search across L0–L3 cards and ProofCore facts |
+| `engine/kb.py --config <cfg> explore "<topic>" --depth l1\|l2\|l3\|all` | Progressive search across L0–L3 cards and ProofCore facts |
 | `engine/kb.py --config <cfg> impact --table\|--lock\|--enum\|--trigger\|--repo\|--endpoint <target>` | Reverse blast-radius lookup from SQLite fact tables |
 | `engine/kb.py --config <cfg> validate --strict-size [--cards-only]` | Strict structural, link, trigger-parity, landmine-index & `WRONGTYPE` doc gate |
 | `engine/kb.py --config <cfg> freshness --strict` | Detect stale card pins against live `origin/master` commit SHAs |
@@ -128,9 +130,10 @@ python engine/kb.py --config docs/kb/kb.config.json validate --cards-only --stri
 
 ```text
 proofkb/
-├── engine/                       # Zero-dependency Python 3 stdlib engine & SQLite FTS5 indexer
+├── engine/                       # Dual-Channel AST (optional Tree-sitter) + zero-dep stdlib & SQLite FTS5 engine
+│   ├── ast_extractor.py          # Dual-Channel AST comment masker + DocCommentIndex + comment_signals
 │   ├── config_loader.py          # kb.config.json schema loader & zero-config domain inference
-│   ├── build_proofcore.py        # Read-only git archive polyglot scanner & card indexer
+│   ├── build_proofcore.py        # Read-only git archive polyglot scanner, E1 & card indexer
 │   └── kb.py                     # CLI: init, prd-check, explore, impact, validate, freshness
 ├── templates/                    # Copy-ready L0-L3 starter templates & kb.config.example.json
 ├── agent-kit/                    # Universal AI coding agent skill & 4-stage prompt playbooks

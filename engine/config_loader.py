@@ -34,6 +34,19 @@ DEFAULT_FORBIDDEN_LINK_PATTERNS: Tuple[str, ...] = (
 )
 DEFAULT_REQUIRE_NONEMPTY_TABLES: Tuple[str, ...] = ("repos",)
 DEFAULT_BRANCH_NAMES: Tuple[str, ...] = ("master", "main")
+DEFAULT_E1_RUNTIME_FILE = "04-impact/e1-runtime.json"
+VALID_E1_RESOURCE_TYPES: Set[str] = {"table", "job", "switch", "endpoint", "service", "infra"}
+VALID_E1_STATUSES: Set[str] = {
+    "RUNNING",
+    "ACTIVE",
+    "STOPPED",
+    "DORMANT",
+    "NOT_CONFIGURED",
+    "RISK_ON",
+    "FALSE_NEGATIVE_WARN",
+    "UNCLONED_GAP",
+    "NEEDS_E1_CHECK",
+}
 
 
 def _as_str_list(val: Any, default: Sequence[str] = ()) -> List[str]:
@@ -236,9 +249,10 @@ class KBConfig:
     )
     triggers: Dict[str, Dict[str, Any]] = dataclasses.field(default_factory=dict)
     capability_known_gaps: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
+    e1_runtime_file: str = DEFAULT_E1_RUNTIME_FILE
     config_path: Optional[pathlib.Path] = None
 
-    def to_scan_options(self, scan_working_tree: bool = False) -> Dict[str, Any]:
+    def to_scan_options(self, scan_working_tree: bool = False, parser_engine: str = "regex-fallback") -> Dict[str, Any]:
         """Return a plain, picklable dict of scanner options for worker processes."""
         return {
             "core_tables": list(self.core_tables),
@@ -251,6 +265,7 @@ class KBConfig:
             "uncloned_known_gaps": [dict(g) for g in self.uncloned_known_gaps],
             "default_branches": list(self.default_branches),
             "scan_working_tree": bool(scan_working_tree),
+            "parser_engine": str(parser_engine),
         }
 
 
@@ -391,5 +406,6 @@ def load_config(
         require_nonempty_tables=require_nonempty,
         triggers=_normalize_triggers(raw.get("triggers")),
         capability_known_gaps=_normalize_capability_gaps(raw.get("capability_known_gaps")),
+        e1_runtime_file=str(raw.get("e1_runtime_file") or DEFAULT_E1_RUNTIME_FILE).strip() or DEFAULT_E1_RUNTIME_FILE,
         config_path=found_cfg,
     )

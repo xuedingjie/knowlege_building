@@ -42,9 +42,10 @@ Explicit CLI flags (`--kb-root`, `--code-root`, `--out-dir`) always override the
 | `frontend_isolation_prefixes` | `string[]` | `[]` | Repo-name prefixes (e.g. `["cloud__"]`) enforcing that frontends with a prefix only link `fe_to_be_http` edges to backends sharing that prefix, eliminating cross-stack route false positives. |
 | `uncloned_known_gaps` | `UnclonedGap[]` | `[]` | Explicit registry of live production services not cloned into `code_root` (inserted into `repos` with `status = "uncloned_known_gap"`). |
 | `forbidden_link_patterns` | `string[]` | `["private/", "docs/private/"]` | Substring patterns forbidden in relative Markdown links during `validate` (prevents leaking links to legacy or private folders). |
-| `require_nonempty_tables` | `string[]` | `["repos"]` | ProofCore SQLite tables asserted non-empty during `validate`. Set to all 7 tables in mature repos for strict scanner regression protection. |
+| `require_nonempty_tables` | `string[]` | `["repos"]` | ProofCore SQLite tables asserted non-empty during `validate`. Set to the applicable tables (out of the 9 fact tables) in mature repos for strict scanner regression protection. |
 | `triggers` | `Record<string, TriggerSpec>` | `{}` | Controlled trigger catalog (`TRG-01`..`TRG-NN`) driving `prd-check`, `explore`, and `validate` domain trigger parity. |
 | `capability_known_gaps` | `CapabilityGap[]` | `[]` | Explicit capability boundaries or uncloned-service alerts surfaced automatically during `prd-check`. |
+| `e1_runtime_file` | `string` | `"04-impact/e1-runtime.json"` | Optional structured E1 production runtime snapshot JSON (relative to `kb_root`) indexed into SQLite `e1_runtime` table and validated for schema, content parity, and zero secrets/private IPs. |
 
 ---
 

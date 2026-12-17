@@ -34,10 +34,13 @@ try:
         tokenize_for_fts,
     )
     from .config_loader import (
+        DEFAULT_E1_RUNTIME_FILE,
         DEFAULT_FE_API_PREFIXES,
         DEFAULT_FORBIDDEN_LINK_PATTERNS,
         DEFAULT_REQUIRE_NONEMPTY_TABLES,
         KBConfig,
+        VALID_E1_RESOURCE_TYPES,
+        VALID_E1_STATUSES,
         load_config,
         resolve_valid_domains,
     )
@@ -50,10 +53,13 @@ except ImportError:
         tokenize_for_fts,
     )
     from config_loader import (  # type: ignore[no-redef]
+        DEFAULT_E1_RUNTIME_FILE,
         DEFAULT_FE_API_PREFIXES,
         DEFAULT_FORBIDDEN_LINK_PATTERNS,
         DEFAULT_REQUIRE_NONEMPTY_TABLES,
         KBConfig,
+        VALID_E1_RESOURCE_TYPES,
+        VALID_E1_STATUSES,
         load_config,
         resolve_valid_domains,
     )
@@ -297,6 +303,356 @@ def _load_repo_sha_map(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
     for r in conn.execute("SELECT * FROM repos"):
         out[r["repo"]] = dict(r)
     return out
+
+
+_E1_STATUS_PRIORITY: Dict[str, int] = {
+    "RISK_ON": 0,
+    "FALSE_NEGATIVE_WARN": 1,
+    "UNCLONED_GAP": 2,
+    "RUNNING": 3,
+    "ACTIVE": 4,
+    "STOPPED": 5,
+    "DORMANT": 6,
+    "NOT_CONFIGURED": 7,
+    "NEEDS_E1_CHECK": 8,
+}
+
+RE_E1_SENSITIVE = re.compile(
+    r"(?:\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"
+    r"|-----BEGIN\s+[A-Z ]*PRIVATE\s+KEY-----"
+    r"|\b(?:AKIA|LTAI)[A-Za-z0-9]{12,}\b"
+    r"|\bBearer\s+[A-Za-z0-9._~+/-]{12,}"
+    r"|(?<![A-Za-z0-9])(?:password|passwd|app[_.]?secret|access[_.]?key[_.]?secret|secret[_.]?key|private[_.]?key)\b\s*[:=]\s*['\"]?[A-Za-z0-9!@#$%^&*._-]{6,}"
+    r"|[A-Za-z]:\\+Users\\+|/(?:Users|home)/[a-zA-Z0-9._-]+/)",
+    re.IGNORECASE,
+)
+RE_E1_SENSITIVE_KEY = re.compile(
+    r"^(?:password|passwd|app_?secret|access_?key_?secret|private_?key|secret_?key)$",
+    re.IGNORECASE,
+)
+
+
+def _e1_doc_has_sensitive(obj: Any) -> bool:
+    """Recursively scan decoded JSON keys and string values so JSON escapes (`\\\\`, `\\\"`) never hide secrets or paths."""
+    if isinstance(obj, str):
+        return bool(RE_E1_SENSITIVE.search(obj))
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                if RE_E1_SENSITIVE.search(k):
+                    return True
+                if RE_E1_SENSITIVE_KEY.match(k.strip()) and isinstance(v, str) and len(v.strip()) >= 4:
+                    return True
+                if isinstance(v, str) and RE_E1_SENSITIVE.search(f"{k}={v}"):
+                    return True
+            if _e1_doc_has_sensitive(v):
+                return True
+        return False
+    if isinstance(obj, list):
+        return any(_e1_doc_has_sensitive(item) for item in obj)
+    return False
+
+
+def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ? LIMIT 1",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _column_exists(conn: sqlite3.Connection, table_name: str, col_name: str) -> bool:
+    if not _table_exists(conn, table_name):
+        return False
+    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+    return col_name in cols
+
+
+def _load_e1_runtime(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    if not _table_exists(conn, "e1_runtime"):
+        return []
+    out: List[Dict[str, Any]] = []
+    for r in conn.execute("SELECT * FROM e1_runtime").fetchall():
+        d = dict(r)
+        d["triggers"] = json.loads(d.pop("triggers_json", "[]") or "[]")
+        d["match_aliases"] = json.loads(d.pop("match_aliases_json", "[]") or "[]")
+        out.append(d)
+    return out
+
+
+def _annotate_tables_with_e1(
+    tables: Sequence[Dict[str, Any]],
+    e1_items: Sequence[Dict[str, Any]],
+) -> None:
+    if not tables or not e1_items:
+        return
+    tbl_e1: Dict[str, Dict[str, Any]] = {}
+    for it in e1_items:
+        if it["resource_type"] == "table":
+            key = it["name"].strip().lower().split(".")[-1]
+            if key not in tbl_e1:
+                tbl_e1[key] = it
+    for tb in tables:
+        bare = str(tb.get("table") or "").strip().lower().split(".")[-1]
+        hit = tbl_e1.get(bare)
+        if hit:
+            tb["e1_id"] = hit["id"]
+            tb["e1_status"] = hit["status"]
+            tb["e1_evidence"] = hit["evidence"]
+            tb["e1_action_hint"] = hit["action_hint"]
+
+
+def _e1_endpoint_matches(ep_bare_low: str, cand_low: str) -> bool:
+    """
+    Strict exact or path-segment-anchored match for E1 endpoint/job badges.
+    Prevents substring bleed across sibling jobs or similarly prefixed endpoints.
+    """
+    if not ep_bare_low or not cand_low:
+        return False
+    if ep_bare_low == cand_low:
+        return True
+    if "/" in ep_bare_low:
+        ep_norm = "/" + ep_bare_low.strip("/")
+        if cand_low.startswith("/"):
+            c_norm = "/" + cand_low.strip("/")
+            return ep_norm == c_norm
+        return ep_norm.endswith("/" + cand_low)
+    return False
+
+
+def _annotate_entrypoints_with_e1(
+    entrypoints: Sequence[Dict[str, Any]],
+    e1_items: Sequence[Dict[str, Any]],
+) -> None:
+    if not entrypoints or not e1_items:
+        return
+    ep_e1 = [it for it in e1_items if it["resource_type"] in ("job", "endpoint")]
+    if not ep_e1:
+        return
+    for ep in entrypoints:
+        raw_name = str(ep.get("name") or "").strip()
+        bare_name = raw_name.split(" ", 1)[1].strip() if " " in raw_name and raw_name.split(" ", 1)[0].isupper() else raw_name
+        name_low = bare_name.lower()
+        ep_repo = str(ep.get("repo") or "").strip()
+        best: Optional[Tuple[int, Dict[str, Any]]] = None
+        for it in ep_e1:
+            if it["repo"] and ep_repo and it["repo"] != ep_repo:
+                continue
+            it_name_low = it["name"].strip().lower()
+            score = 0
+            if _e1_endpoint_matches(name_low, it_name_low):
+                score = 10
+            else:
+                for al in it.get("match_aliases") or []:
+                    al_low = al.strip().lower()
+                    if _e1_endpoint_matches(name_low, al_low):
+                        score = max(score, 8)
+            if score > 0 and (best is None or score > best[0]):
+                best = (score, it)
+        if best is not None:
+            hit = best[1]
+            ep["e1_id"] = hit["id"]
+            ep["e1_status"] = hit["status"]
+            ep["e1_evidence"] = hit["evidence"]
+
+
+def _query_e1_runtime(
+    e1_items: Sequence[Dict[str, Any]],
+    *,
+    triggers: Optional[Sequence[str]] = None,
+    tables: Optional[Sequence[str]] = None,
+    repos: Optional[Sequence[str]] = None,
+    endpoints: Optional[Sequence[str]] = None,
+    query_tokens: Optional[Set[str]] = None,
+    limit: int = 12,
+) -> List[Dict[str, Any]]:
+    if not e1_items:
+        return []
+    trg_set = {t.strip().upper() for t in (triggers or []) if t and t.strip()}
+    tbl_set = {t.strip().lower().split(".")[-1] for t in (tables or []) if t and t.strip()}
+    repo_set = {r.strip() for r in (repos or []) if r and r.strip()}
+    ep_terms = [e.strip().lower() for e in (endpoints or []) if e and len(e.strip()) >= 3]
+    q_toks = {t.lower() for t in (query_tokens or set()) if len(t) >= 2}
+
+    scored: List[Tuple[int, int, str, Dict[str, Any]]] = []
+    for it in e1_items:
+        sc = 0
+        nm_low = it["name"].lower()
+        aliases_low = [a.lower() for a in (it.get("match_aliases") or [])]
+        blob = " ".join([nm_low, *aliases_low, it.get("evidence", "").lower(), it.get("action_hint", "").lower()])
+
+        if tbl_set:
+            if it["resource_type"] == "table" and nm_low.split(".")[-1] in tbl_set:
+                sc += 25
+            elif any(tb in aliases_low or (len(tb) >= 5 and tb in blob) for tb in tbl_set):
+                sc += 12
+        for ep in ep_terms:
+            ep_bare = ep.split(" ", 1)[1].strip() if " " in ep and ep.split(" ", 1)[0].isalpha() else ep
+            if it["resource_type"] in ("job", "endpoint", "service") and (
+                _e1_endpoint_matches(ep_bare, nm_low)
+                or _e1_endpoint_matches(nm_low, ep_bare)
+                or any(
+                    _e1_endpoint_matches(ep_bare, a) or _e1_endpoint_matches(a, ep_bare)
+                    for a in aliases_low
+                )
+            ):
+                sc += 22
+        if repo_set and it["repo"] in repo_set:
+            sc += 10
+        it_trgs = set(it.get("triggers") or [])
+        trg_hits = trg_set.intersection(it_trgs)
+        if trg_hits:
+            sc += 5 * len(trg_hits)
+        if q_toks:
+            blob_toks = set(tokenize_for_fts(blob).split())
+            matched = q_toks.intersection(blob_toks)
+            for tok in matched:
+                sc += 6 if (tok.isascii() and ("_" in tok or len(tok) >= 6)) else 1
+            for tok in q_toks:
+                if len(tok) >= 4 and (tok in nm_low or any(tok in a for a in aliases_low)):
+                    sc += 8
+        if sc > 0:
+            prio = _E1_STATUS_PRIORITY.get(it["status"], 9)
+            scored.append((-sc, prio, it["id"], it))
+
+    scored.sort(key=lambda x: (x[0], x[1], x[2]))
+    return [x[3] for x in scored[:limit]]
+
+
+def _query_comment_signals(
+    conn: sqlite3.Connection,
+    *,
+    repos: Optional[Sequence[str]] = None,
+    terms: Optional[Sequence[str]] = None,
+    kinds: Optional[Sequence[str]] = None,
+    limit: int = 8,
+) -> List[Dict[str, Any]]:
+    if not _table_exists(conn, "comment_signals"):
+        return []
+    repo_list = [r.strip() for r in (repos or []) if r and r.strip()]
+    term_list: List[str] = []
+    for t in (terms or []):
+        tl = str(t or "").strip().lower()
+        if len(tl) >= 4 and tl not in ("order", "status", "type", "code", "info", "config", "service", "impl"):
+            if tl not in term_list:
+                term_list.append(tl)
+
+    if not repo_list and not term_list:
+        return []
+
+    where_clauses: List[str] = []
+    params: List[Any] = []
+    if kinds:
+        placeholders = ",".join("?" for _ in kinds)
+        where_clauses.append(f"signal_kind IN ({placeholders})")
+        params.extend(kinds)
+    if repo_list:
+        placeholders = ",".join("?" for _ in repo_list[:10])
+        where_clauses.append(f"repo IN ({placeholders})")
+        params.extend(repo_list[:10])
+    if term_list:
+        t_sub: List[str] = []
+        for tl in term_list[:10]:
+            esc = _escape_like(tl)
+            t_sub.append(
+                "(lower(snippet) LIKE ? ESCAPE '\\' OR lower(symbol_hint) LIKE ? ESCAPE '\\' OR lower(file_path) LIKE ? ESCAPE '\\')"
+            )
+            params.extend([f"%{esc}%", f"%{esc}%", f"%{esc}%"])
+        where_clauses.append("(" + " OR ".join(t_sub) + ")")
+
+    sql = (
+        "SELECT repo, file_path, line_no, signal_kind, symbol_hint, snippet FROM comment_signals "
+        + ("WHERE " + " AND ".join(where_clauses) if where_clauses else "")
+        + " ORDER BY CASE signal_kind WHEN 'warning_comment' THEN 1 WHEN 'commented_guard' THEN 2 ELSE 3 END, repo, file_path, line_no "
+        + f"LIMIT {max(1, int(limit) * 2)}"
+    )
+    rows = conn.execute(sql, params).fetchall()
+    out: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str, int]] = set()
+    for r in rows:
+        key = (r["repo"], r["file_path"], int(r["line_no"]))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(dict(r))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _build_comment_signal_terms(
+    tables: Sequence[str],
+    q_tokens: Sequence[str],
+    ep_hints: Sequence[str],
+    l2_data: Dict[str, Any],
+) -> List[str]:
+    """Build balanced, deduplicated search terms for `comment_signals` (tables + touched file stems + ASCII tokens)."""
+    generic_stems = {
+        "index", "main", "app", "util", "utils", "handler", "service",
+        "controller", "model", "models", "common", "base", "helper", "types",
+    }
+
+    def _stem(fp: str) -> str:
+        base = fp.replace("\\", "/").rsplit("/", 1)[-1]
+        if "." in base:
+            base = base.rsplit(".", 1)[0]
+        return base.strip()
+
+    uniq_tables: List[str] = []
+    for t in tables:
+        tl = str(t or "").strip()
+        if tl and tl not in uniq_tables:
+            uniq_tables.append(tl)
+
+    file_stems: List[str] = []
+    seen_stems: Set[str] = set()
+
+    def _add_stem(fp: str) -> None:
+        st = _stem(fp)
+        stl = st.lower()
+        if len(st) >= 5 and stl not in generic_stems and stl not in seen_stems:
+            seen_stems.add(stl)
+            file_stems.append(st)
+
+    for tb in (l2_data.get("proofcore_tables") or []):
+        for bucket in ("writers", "orm_only"):
+            for w in tb.get(bucket, []):
+                for smp in (w.get("samples") or []):
+                    _add_stem(str(smp).split(":", 1)[0])
+    for lk in (l2_data.get("proofcore_locks") or []):
+        if lk.get("file_path"):
+            _add_stem(str(lk["file_path"]))
+    for ep in (l2_data.get("proofcore_entrypoints") or []):
+        if ep.get("file_path"):
+            _add_stem(str(ep["file_path"]))
+
+    ascii_hints: List[str] = []
+    for tok in list(q_tokens) + list(ep_hints):
+        s = str(tok or "").strip()
+        if s.isascii() and len(s) >= 5 and s not in ascii_hints:
+            ascii_hints.append(s)
+
+    out: List[str] = []
+    seen: Set[str] = set()
+
+    def _push(items: Sequence[str], cap: int) -> None:
+        added = 0
+        for it in items:
+            il = it.lower()
+            if il not in seen:
+                seen.add(il)
+                out.append(it)
+                added += 1
+                if added >= cap or len(out) >= 10:
+                    return
+
+    _push(uniq_tables, 4)
+    _push(file_stems, 4)
+    _push(ascii_hints, 2)
+    _push(uniq_tables, 10)
+    _push(file_stems, 10)
+    _push(ascii_hints, 10)
+    return out[:10]
 
 
 def _infer_triggers_from_query(
@@ -827,20 +1183,26 @@ def _query_proofcore_enums(
             return (0, int(s), s)
         return (1, 0, s.lower())
 
+    has_doc_col = _column_exists(conn, "enums_constants", "doc_comment")
+    doc_sel = "doc_comment" if has_doc_col else "'' AS doc_comment"
+
     candidates_by_id: Dict[int, Tuple[int, int, str, str, Tuple[int, int, str], Dict[str, Any]]] = {}
     for term_idx, term in enumerate(clean_terms[:12]):
         esc = _escape_like(term)
         term_nound = term.replace("_", "")
         esc_nound = _escape_like(term_nound)
-        sql = """
-            SELECT id, repo, group_name, code_val, symbol, file_path, line_no, snippet
+        doc_where = " OR lower(doc_comment) LIKE ? ESCAPE '\\'" if has_doc_col else ""
+        sql = f"""
+            SELECT id, repo, group_name, code_val, symbol, file_path, line_no, snippet, {doc_sel}
             FROM enums_constants
             WHERE (lower(group_name) LIKE ? ESCAPE '\\'
                    OR replace(lower(group_name), '_', '') LIKE ? ESCAPE '\\'
                    OR lower(symbol) LIKE ? ESCAPE '\\'
-                   OR replace(lower(symbol), '_', '') LIKE ? ESCAPE '\\')
+                   OR replace(lower(symbol), '_', '') LIKE ? ESCAPE '\\'{doc_where})
         """
         params: List[Any] = [f"%{esc}%", f"%{esc_nound}%", f"%{esc}%", f"%{esc_nound}%"]
+        if has_doc_col:
+            params.append(f"%{esc}%")
         if repo_filter:
             sql += " AND repo = ?"
             params.append(repo_filter)
@@ -1645,9 +2007,12 @@ def run_explore(
             ],
         }
 
+        e1_all = _load_e1_runtime(conn)
+        ep_hints: List[str] = []
         l2_data: Dict[str, Any] = {}
         if depth in ("l2", "l3", "all"):
             pc_tables = _query_proofcore_for_tables(conn, tables, repo_map, max_tables=8)
+            _annotate_tables_with_e1(pc_tables, e1_all)
             pc_locks = _query_proofcore_locks(
                 conn, locks, lock_tables, repos, repo_map,
                 trigger_catalog=trigger_catalog,
@@ -1661,6 +2026,7 @@ def run_explore(
                     if eh not in ep_hints:
                         ep_hints.insert(0, eh)
             pc_eps = _query_proofcore_entrypoints(conn, ep_hints, repos, repo_map, limit=18)
+            _annotate_entrypoints_with_e1(pc_eps, e1_all)
             # Augment `repos` with ProofCore-discovered writers/locks/entrypoints so `call_edges`
             # and `diverged_workspace_repos` still surface when KB cards have `repos: []`.
             discovered_repos: List[str] = list(dict.fromkeys(repos))
@@ -1728,6 +2094,23 @@ def run_explore(
             if hit_trg_set:
                 redlines = [r for r in redlines if r["code"] in hit_trg_set]
             e1_items = _collect_e1_preflight(conn, hit_trg_set, q_tokens, trigger_catalog)
+            e1_structured = _query_e1_runtime(
+                e1_all,
+                triggers=hit_triggers,
+                tables=tables[:8],
+                repos=list(dict.fromkeys(repos))[:8],
+                endpoints=[ep.get("name", "") for ep in (l2_data.get("proofcore_entrypoints") or [])[:8]],
+                query_tokens=q_tokens,
+                limit=10,
+            )
+            cs_terms = _build_comment_signal_terms(tables, q_tokens, ep_hints, l2_data)
+            comment_signals = _query_comment_signals(
+                conn,
+                repos=list(dict.fromkeys(repos))[:6] if repos else None,
+                terms=cs_terms[:10] if cs_terms else None,
+                kinds=["warning_comment", "commented_guard"],
+                limit=5,
+            ) if cs_terms else []
 
             known_gaps = [
                 {
@@ -1763,6 +2146,8 @@ def run_explore(
                 "tech_design_mustcovers": td_items,
                 "redlines": redlines,
                 "e1_preflight": e1_items,
+                "e1_runtime": e1_structured,
+                "comment_signals": comment_signals,
                 "known_gaps": known_gaps,
                 "diverged_workspace_repos": diverged_warnings,
             }
@@ -1838,7 +2223,8 @@ def format_explore_md(res: Dict[str, Any]) -> str:
             lines.append("")
             lines.append("### Cross-Repo Shared Table Writers, ORM Entities & Readers (ProofCore)")
             for tb in l2["proofcore_tables"]:
-                lines.append(f"- **Table `{tb['table']}`** ({tb['total_refs']} refs)")
+                e1_tag = f" `[E1 {tb['e1_status']}]`" if tb.get("e1_status") else ""
+                lines.append(f"- **Table `{tb['table']}`**{e1_tag} ({tb['total_refs']} refs)")
                 for w in tb["writers"][:6]:
                     mstr = ", ".join(f"{k}:{v}" for k, v in w["modes"].items())
                     div_tag = " `[unmerged local branch]`" if w["diverged"] else ""
@@ -1868,8 +2254,10 @@ def format_explore_md(res: Dict[str, Any]) -> str:
             lines.append("")
             lines.append("### Related Entrypoints / Jobs / MQ / FE Calls (ProofCore)")
             for ep in l2["proofcore_entrypoints"][:12]:
+                e1_tag = f" `[E1 {ep['e1_status']}]`" if ep.get("e1_status") else ""
+                doc_part = f" — {ep['doc_comment']}" if ep.get("doc_comment") else ""
                 lines.append(
-                    f"- `[{ep['kind']}]` `{ep['name']}` — `{ep['repo']}@{ep['master_sha']}` `{ep['file_path']}:{ep['line_no']}`"
+                    f"- `[{ep['kind']}]` `{ep['name']}`{e1_tag}{doc_part} — `{ep['repo']}@{ep['master_sha']}` `{ep['file_path']}:{ep['line_no']}`"
                 )
 
         ce = l2.get("proofcore_call_edges") or {}
@@ -1890,8 +2278,9 @@ def format_explore_md(res: Dict[str, Any]) -> str:
             lines.append("### Related Enums & Constants (`enums_constants`)")
             for en in l2["proofcore_enums"][:8]:
                 val_part = f" = `{en['code_val']}`" if str(en.get("code_val") or "").strip() else ""
+                doc_part = f" — {en['doc_comment']}" if en.get("doc_comment") else ""
                 lines.append(
-                    f"- `{en['group_name']}.{en['symbol']}`{val_part} (`{en['repo']}` `{en['file_path']}:{en['line_no']}`)"
+                    f"- `{en['group_name']}.{en['symbol']}`{val_part}{doc_part} (`{en['repo']}` `{en['file_path']}:{en['line_no']}`)"
                 )
         lines.append("")
 
@@ -1924,10 +2313,22 @@ def format_explore_md(res: Dict[str, Any]) -> str:
             lines.append("### Engineering Redlines (`05-playbooks/redline-router.md`)")
             for rl in l3["redlines"]:
                 lines.append(f"- **{rl['code']}** {rl['heading']}: {rl['summary']}")
+        if l3.get("e1_runtime"):
+            lines.append("### Structured E1 Runtime Status (`e1_runtime`)")
+            for it in l3["e1_runtime"]:
+                hint = f" | Action: {it['action_hint']}" if it.get("action_hint") else ""
+                lines.append(f"- `[E1 {it['status']}]` **[{it['resource_type']}] `{it['name']}`**: {it['evidence']}{hint}")
         if l3.get("e1_preflight"):
             lines.append("### E1 Runtime Preflight (`04-impact/e1-runtime-card.md`)")
             for item in l3["e1_preflight"]:
                 lines.append(f"- {item}")
+        if l3.get("comment_signals"):
+            lines.append("### Comment Risk Signals (Non-Executable Comments · `comment_signals`)")
+            lines.append("> Extracted strictly from source comment nodes — NOT live executable code.")
+            for cs in l3["comment_signals"]:
+                lines.append(
+                    f"- `[{cs['signal_kind']}]` `{cs['repo']}` `{cs['file_path']}:{cs['line_no']}` — {cs['snippet']}"
+                )
         if l3.get("diverged_workspace_repos"):
             lines.append("### Unmerged Local Workspace Branch Warnings")
             for dv in l3["diverged_workspace_repos"]:
@@ -2017,8 +2418,11 @@ def run_impact(
             "ambiguous_repo_matches": [],
             "repo_not_found": None,
             "enums": [],
+            "e1_runtime": [],
+            "comment_signals": [],
             "kb_cards": [],
         }
+        e1_all = _load_e1_runtime(conn)
 
         card_rows_by_id: Dict[str, sqlite3.Row] = {}
         filter_card_sets: List[Set[str]] = []
@@ -2257,10 +2661,12 @@ def run_impact(
                     )
             out["call_edges"] = _query_proofcore_call_edges(conn, [rn], limit=20)
             if not enum and not table:
+                has_doc_col = _column_exists(conn, "enums_constants", "doc_comment")
+                doc_sel = "doc_comment" if has_doc_col else "'' AS doc_comment"
                 out["enums"] = [
                     dict(r)
                     for r in conn.execute(
-                        "SELECT repo, group_name, code_val, symbol, file_path, line_no FROM enums_constants WHERE repo = ? ORDER BY group_name, code_val LIMIT 25",
+                        f"SELECT repo, group_name, code_val, symbol, file_path, line_no, {doc_sel} FROM enums_constants WHERE repo = ? ORDER BY group_name, code_val LIMIT 25",
                         (rn,),
                     ).fetchall()
                 ]
@@ -2335,6 +2741,47 @@ def run_impact(
         for wt in out["wrongtype_risks"]:
             wt_by_key[wt["normalized_key"]] = wt
         out["wrongtype_risks"] = list(wt_by_key.values())
+
+        _annotate_tables_with_e1(out["tables"], e1_all)
+        _annotate_entrypoints_with_e1(out["entrypoints"], e1_all)
+
+        e1_tbls = [t_query_for_inter] if t_query_for_inter else [tb["table"] for tb in out["tables"][:6]]
+        e1_repos = [resolved_repo_name] if resolved_repo_name else []
+        e1_eps = [endpoint.split("?", 1)[0].strip()] if endpoint else [ep["name"] for ep in out["entrypoints"][:6]]
+        e1_trgs = [trigger.strip().upper()] if trigger else []
+        e1_qtoks: Set[str] = set()
+        if lock:
+            e1_qtoks.add(lock.strip().lower())
+        if enum:
+            e1_qtoks.add(enum.strip().lower())
+        out["e1_runtime"] = _query_e1_runtime(
+            e1_all,
+            triggers=e1_trgs,
+            tables=e1_tbls,
+            repos=e1_repos,
+            endpoints=e1_eps,
+            query_tokens=e1_qtoks,
+            limit=12,
+        )
+
+        cs_terms: List[str] = []
+        if t_query_for_inter:
+            cs_terms.append(t_query_for_inter.split(".")[-1])
+        if lock:
+            cs_terms.append(normalize_lock_prefix(lock) or lock)
+        if endpoint:
+            cs_terms.append(endpoint.split("?", 1)[0].strip())
+        if enum:
+            cs_terms.append(enum.strip())
+        cs_repos = [resolved_repo_name] if resolved_repo_name else None
+        if cs_repos or cs_terms:
+            out["comment_signals"] = _query_comment_signals(
+                conn,
+                repos=cs_repos,
+                terms=cs_terms or None,
+                limit=8,
+            )
+
         return out
     finally:
         conn.close()
@@ -2409,7 +2856,11 @@ def format_impact_md(res: Dict[str, Any]) -> str:
     if res.get("tables"):
         lines.append("## Cross-Repo Shared Table Blast Radius")
         for tb in res["tables"]:
-            lines.append(f"### Table `{tb['table']}` ({tb['total_refs']} refs)")
+            e1_tag = f" `[E1 {tb['e1_status']}]`" if tb.get("e1_status") else ""
+            lines.append(f"### Table `{tb['table']}`{e1_tag} ({tb['total_refs']} refs)")
+            if tb.get("e1_evidence"):
+                hint_part = f" | Action: {tb['e1_action_hint']}" if tb.get("e1_action_hint") else ""
+                lines.append(f"- **E1 Runtime**: {tb['e1_evidence']}{hint_part}")
             if tb["writers"]:
                 lines.append("- **Writers (SQL / ORM)**:")
                 for w in tb["writers"]:
@@ -2469,8 +2920,10 @@ def format_impact_md(res: Dict[str, Any]) -> str:
     if res.get("entrypoints"):
         lines.append("## Related Entrypoints / Jobs / MQ / FE Calls")
         for ep in res["entrypoints"][:25]:
+            e1_tag = f" `[E1 {ep['e1_status']}]`" if ep.get("e1_status") else ""
+            doc_part = f" — {ep['doc_comment']}" if ep.get("doc_comment") else ""
             lines.append(
-                f"- `[{ep['kind']}]` `{ep['name']}` — `{ep['repo']}@{ep.get('master_sha', '')}` `{ep['file_path']}:{ep['line_no']}`"
+                f"- `[{ep['kind']}]` `{ep['name']}`{e1_tag}{doc_part} — `{ep['repo']}@{ep.get('master_sha', '')}` `{ep['file_path']}:{ep['line_no']}`"
             )
         lines.append("")
 
@@ -2480,14 +2933,34 @@ def format_impact_md(res: Dict[str, Any]) -> str:
             rp = f"`{en['repo']}` " if en.get("repo") else ""
             cv = str(en.get("code_val") or "").strip()
             val_part = f" = `{cv}`" if cv else ""
+            doc_part = f" — {en['doc_comment']}" if en.get("doc_comment") else ""
             lines.append(
-                f"- `{en['group_name']}.{en['symbol']}`{val_part} ({rp}`{en['file_path']}:{en['line_no']}`)"
+                f"- `{en['group_name']}.{en['symbol']}`{val_part}{doc_part} ({rp}`{en['file_path']}:{en['line_no']}`)"
+            )
+        lines.append("")
+
+    if res.get("e1_runtime"):
+        lines.append("## Structured E1 Runtime Status (`e1_runtime`)")
+        for it in res["e1_runtime"]:
+            hint = f" | Action: {it['action_hint']}" if it.get("action_hint") else ""
+            lines.append(
+                f"- `[E1 {it['status']}]` **[{it['resource_type']}] `{it['name']}`** ({it.get('cluster') or it.get('repo') or 'E1'}): {it['evidence']}{hint}"
+            )
+        lines.append("")
+
+    if res.get("comment_signals"):
+        lines.append("## Comment Risk Signals (Non-Executable Comments · `comment_signals`)")
+        lines.append("> Extracted strictly from source comment nodes — NOT live executable code.")
+        for cs in res["comment_signals"]:
+            sym = f" (`{cs['symbol_hint']}`)" if cs.get("symbol_hint") else ""
+            lines.append(
+                f"- `[{cs['signal_kind']}]` `{cs['repo']}` `{cs['file_path']}:{cs['line_no']}`{sym} — {cs['snippet']}"
             )
         lines.append("")
 
     if res.get("kb_cards"):
         lines.append("## Related KB Cards")
-        for c in res["kb_cards"][:20]:
+        for c in res["kb_cards"]:
             lines.append(f"- `[{c['layer']}/{c['kind']}]` `{c['path']}` — {c['title']}")
 
     return "\n".join(lines).strip() + "\n"
@@ -2532,6 +3005,8 @@ def run_prd_check(
         },
         "section_6_e1_preflight_and_boundaries": {
             "e1_preflight": l3.get("e1_preflight", []),
+            "e1_runtime": l3.get("e1_runtime", []),
+            "comment_signals": l3.get("comment_signals", []),
             "known_gaps": l3.get("known_gaps", []),
             "uncloned_known_gaps": l3.get("known_gaps", []),
             "diverged_workspace_repos": l3.get("diverged_workspace_repos", []),
@@ -2588,7 +3063,8 @@ def format_prd_check_md(card: Dict[str, Any]) -> str:
         for tb in s2["cross_repo_writers"][:6]:
             w_brief = ", ".join(f"`{w['repo']}@{w['master_sha']}`" for w in tb["writers"][:5])
             orm_brief = ", ".join(f"`{o['repo']}@{o['master_sha']}`" for o in tb.get("orm_only", [])[:4])
-            line = f"  - Table `{tb['table']}` ({tb['total_refs']} refs) writers: {w_brief or 'no direct write found'}"
+            e1_tag = f" `[E1 {tb['e1_status']}]`" if tb.get("e1_status") else ""
+            line = f"  - Table `{tb['table']}`{e1_tag} ({tb['total_refs']} refs) writers: {w_brief or 'no direct write found'}"
             if orm_brief:
                 line += f" | ORM entities: {orm_brief}"
             lines.append(line)
@@ -2602,8 +3078,10 @@ def format_prd_check_md(card: Dict[str, Any]) -> str:
     if s2["entrypoints"]:
         lines.append("- **Affected Entrypoints / Jobs / MQ / FE Calls (Top 8)**:")
         for ep in s2["entrypoints"][:8]:
+            e1_tag = f" `[E1 {ep['e1_status']}]`" if ep.get("e1_status") else ""
+            doc_part = f" — {ep['doc_comment']}" if ep.get("doc_comment") else ""
             lines.append(
-                f"  - `[{ep['kind']}]` `{ep['name']}` (`{ep['repo']}@{ep['master_sha']}` `{ep['file_path']}:{ep['line_no']}`)"
+                f"  - `[{ep['kind']}]` `{ep['name']}`{e1_tag}{doc_part} (`{ep['repo']}@{ep['master_sha']}` `{ep['file_path']}:{ep['line_no']}`)"
             )
     ce = s2.get("call_edges") or {}
     if ce.get("upstream_callers") or ce.get("downstream_callees"):
@@ -2671,11 +3149,24 @@ def format_prd_check_md(card: Dict[str, Any]) -> str:
     # Section 6
     s6 = card["section_6_e1_preflight_and_boundaries"]
     lines.append("## 6. E1 Runtime Preflight & Known Coverage Boundaries")
+    if s6.get("e1_runtime"):
+        lines.append("- **Structured E1 Runtime Status (`e1_runtime`)**:")
+        for it in s6["e1_runtime"]:
+            hint = f" | Action: {it['action_hint']}" if it.get("action_hint") else ""
+            lines.append(
+                f"  - `[E1 {it['status']}]` **[{it['resource_type']}] `{it['name']}`**: {it['evidence']}{hint}"
+            )
     if s6["e1_preflight"]:
         for item in s6["e1_preflight"]:
             lines.append(f"- {item}")
-    else:
+    elif not s6.get("e1_runtime"):
         lines.append("- Check `04-impact/e1-runtime-card.md` for live environment switches, scheduled jobs, and traffic verification.")
+    if s6.get("comment_signals"):
+        lines.append("- **Source Comment Risk Signals (Non-Executable · `comment_signals`)**:")
+        for cs in s6["comment_signals"]:
+            lines.append(
+                f"  - `[{cs['signal_kind']}]` `{cs['repo']}` `{cs['file_path']}:{cs['line_no']}` — {cs['snippet']}"
+            )
     if s6["diverged_workspace_repos"]:
         lines.append("- **Unmerged Local Branch Isolation Warnings**:")
         for dv in s6["diverged_workspace_repos"]:
@@ -3204,6 +3695,157 @@ def run_validate(
                 }
             )
 
+    # (e5) Structured E1 runtime JSON schema & sanitization check (when present)
+    e1_rel_str = cfg.e1_runtime_file or DEFAULT_E1_RUNTIME_FILE
+    e1_json_path = pathlib.Path(e1_rel_str)
+    if not e1_json_path.is_absolute():
+        e1_json_path = eff_kb_root / e1_json_path
+    e1_disk_tuples: Optional[Set[Tuple[str, ...]]] = None
+    if e1_json_path.exists():
+        e1_disk_tuples = set()
+        e1_seen_ids: Set[str] = set()
+        e1_raw_text = ""
+        try:
+            e1_raw_text = e1_json_path.read_text(encoding="utf-8")
+            e1_doc = json.loads(e1_raw_text)
+            if RE_E1_SENSITIVE.search(e1_raw_text) or _e1_doc_has_sensitive(e1_doc):
+                errors.append(
+                    {
+                        "check": "e1_runtime_sensitive",
+                        "file": e1_rel_str,
+                        "detail": f"Sensitive pattern (private IP / secret / local path) detected in {e1_rel_str}",
+                    }
+                )
+            if not isinstance(e1_doc, dict) or e1_doc.get("schema_version") != 1 or not isinstance(e1_doc.get("items"), list):
+                errors.append(
+                    {
+                        "check": "e1_runtime_schema",
+                        "file": e1_rel_str,
+                        "detail": "e1-runtime.json must be a JSON object with schema_version=1 and list 'items'",
+                    }
+                )
+            else:
+                for idx_i, it in enumerate(e1_doc["items"]):
+                    if not isinstance(it, dict):
+                        errors.append(
+                            {
+                                "check": "e1_runtime_schema",
+                                "file": e1_rel_str,
+                                "detail": f"Item #{idx_i} is not a JSON object",
+                            }
+                        )
+                        continue
+                    eid = str(it.get("id") or "").strip()
+                    rtype = str(it.get("resource_type") or "").strip().lower()
+                    name = str(it.get("name") or "").strip()
+                    status = str(it.get("status") or "").strip().upper()
+                    evidence = str(it.get("evidence") or "").strip()
+                    raw_triggers = it.get("triggers")
+                    raw_aliases = it.get("match_aliases")
+                    if raw_triggers is not None and not isinstance(raw_triggers, list):
+                        errors.append(
+                            {
+                                "check": "e1_runtime_schema",
+                                "file": e1_rel_str,
+                                "detail": f"Item '{eid or idx_i}' field 'triggers' must be a JSON list",
+                            }
+                        )
+                    if raw_aliases is not None and not isinstance(raw_aliases, list):
+                        errors.append(
+                            {
+                                "check": "e1_runtime_schema",
+                                "file": e1_rel_str,
+                                "detail": f"Item '{eid or idx_i}' field 'match_aliases' must be a JSON list",
+                            }
+                        )
+                    if isinstance(raw_triggers, list):
+                        trgs_norm = [str(x).strip().upper() for x in raw_triggers if str(x).strip()]
+                    elif isinstance(raw_triggers, str) and raw_triggers.strip():
+                        trgs_norm = [raw_triggers.strip().upper()]
+                    else:
+                        trgs_norm = []
+                    if isinstance(raw_aliases, list):
+                        aliases_norm = [str(x).strip() for x in raw_aliases if str(x).strip()]
+                    elif isinstance(raw_aliases, str) and raw_aliases.strip():
+                        aliases_norm = [raw_aliases.strip()]
+                    else:
+                        aliases_norm = []
+                    if not eid or not name or not evidence:
+                        errors.append(
+                            {
+                                "check": "e1_runtime_schema",
+                                "file": e1_rel_str,
+                                "detail": f"Item #{idx_i} missing required field (id/name/evidence)",
+                            }
+                        )
+                    elif eid in e1_seen_ids:
+                        errors.append(
+                            {
+                                "check": "e1_runtime_duplicate_id",
+                                "file": e1_rel_str,
+                                "detail": f"Duplicate E1 item id '{eid}'",
+                            }
+                        )
+                    else:
+                        e1_seen_ids.add(eid)
+                        e1_disk_tuples.add(
+                            (
+                                eid,
+                                rtype,
+                                name,
+                                status,
+                                str(it.get("repo") or "").strip(),
+                                str(it.get("cluster") or "").strip(),
+                                json.dumps(trgs_norm, ensure_ascii=False),
+                                str(it.get("observed_at") or e1_doc.get("observed_at") or "").strip(),
+                                evidence,
+                                str(it.get("action_hint") or "").strip(),
+                                json.dumps(aliases_norm, ensure_ascii=False),
+                            )
+                        )
+                    if rtype not in VALID_E1_RESOURCE_TYPES:
+                        errors.append(
+                            {
+                                "check": "e1_runtime_schema",
+                                "file": e1_rel_str,
+                                "detail": f"Item '{eid or idx_i}' has invalid resource_type '{rtype}'",
+                            }
+                        )
+                    if status not in VALID_E1_STATUSES:
+                        errors.append(
+                            {
+                                "check": "e1_runtime_schema",
+                                "file": e1_rel_str,
+                                "detail": f"Item '{eid or idx_i}' has invalid status '{status}'",
+                            }
+                        )
+                    if cfg.triggers and isinstance(raw_triggers, list):
+                        for trg in trgs_norm:
+                            if trg not in cfg.triggers:
+                                errors.append(
+                                    {
+                                        "check": "e1_runtime_schema",
+                                        "file": e1_rel_str,
+                                        "detail": f"Item '{eid or idx_i}' has invalid trigger '{trg}'",
+                                    }
+                                )
+        except Exception as exc:
+            if e1_raw_text and RE_E1_SENSITIVE.search(e1_raw_text):
+                errors.append(
+                    {
+                        "check": "e1_runtime_sensitive",
+                        "file": e1_rel_str,
+                        "detail": f"Sensitive pattern (private IP / secret / local path) detected in {e1_rel_str}",
+                    }
+                )
+            errors.append(
+                {
+                    "check": "e1_runtime_schema",
+                    "file": e1_rel_str,
+                    "detail": f"Failed to parse {e1_rel_str}: {exc}",
+                }
+            )
+
     # (f) ProofCore SQLite check + kb_cards parity + WRONGTYPE lock documentation check
     db_path = cfg.out_dir / "index.sqlite"
     pc_counts: Dict[str, int] = {}
@@ -3224,10 +3866,10 @@ def run_validate(
             existing_tables = {
                 r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             }
-            for tbl in ("repos", "table_refs", "locks", "entrypoints", "enums_constants", "call_edges", "kb_cards"):
+            for tbl in ("repos", "table_refs", "locks", "entrypoints", "enums_constants", "comment_signals", "e1_runtime", "call_edges", "kb_cards"):
                 if tbl not in existing_tables:
                     pc_counts[tbl] = 0
-                    if tbl != "call_edges" or tbl in require_nonempty:
+                    if (tbl not in ("call_edges", "comment_signals", "e1_runtime")) or tbl in require_nonempty:
                         errors.append(
                             {
                                 "check": "proofcore_sqlite",
@@ -3248,6 +3890,32 @@ def run_validate(
                         errors.append(entry)
                     elif tbl in ("repos", "table_refs", "locks", "entrypoints", "enums_constants"):
                         warnings.append(entry)
+
+            if e1_disk_tuples is not None:
+                if "e1_runtime" not in existing_tables:
+                    errors.append(
+                        {
+                            "check": "proofcore_e1_sync",
+                            "file": str(db_path),
+                            "detail": f"{e1_rel_str} exists on disk but SQLite table 'e1_runtime' is missing (run `build_proofcore.py --cards-only`)",
+                        }
+                    )
+                else:
+                    db_e1_tuples = {
+                        tuple(str(r[c] or "") for c in range(11))
+                        for r in conn.execute(
+                            "SELECT id, resource_type, name, status, repo, cluster, triggers_json, observed_at, evidence, action_hint, match_aliases_json FROM e1_runtime"
+                        ).fetchall()
+                    }
+                    if db_e1_tuples != e1_disk_tuples:
+                        diff_ids = sorted({t[0] for t in (e1_disk_tuples ^ db_e1_tuples)})
+                        errors.append(
+                            {
+                                "check": "proofcore_e1_sync",
+                                "file": str(db_path),
+                                "detail": f"SQLite e1_runtime content out of sync with {e1_rel_str} (run `build_proofcore.py --cards-only`): changed_ids={diff_ids[:8]}",
+                            }
+                        )
 
             if "kb_cards" in existing_tables:
                 db_card_paths = {r[0] for r in conn.execute("SELECT path FROM kb_cards").fetchall()}

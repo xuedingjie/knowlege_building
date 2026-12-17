@@ -521,3 +521,154 @@ def test_git_flow_develop_repo_and_empty_commit_safety(tmp_path: pathlib.Path) -
     dev_entry = next(r for r in cat["repos"] if r["repo"] == "gitflow-svc")
     assert dev_entry["diverged"] == 0
     assert dev_entry["diverged_from_master"] is False
+
+
+def test_dual_channel_ast_and_regex_fallback_on_acmeshop(tmp_path: pathlib.Path) -> None:
+    """Verify --parser regex zero-dep fallback AND strict --parser tree-sitter dual-channel AST."""
+    sys.path.insert(0, str(REPO_ROOT / "engine"))
+    import ast_extractor  # type: ignore[import-not-found]
+
+    ws = tmp_path / "acmeshop"
+    shutil.copytree(REPO_ROOT / "examples" / "acmeshop", ws)
+    cfg = ws / "kb" / "kb.config.json"
+
+    # 1. Explicit zero-dep regex fallback must succeed cleanly with 0 errors
+    b_reg = _run([sys.executable, str(BUILD_SCRIPT), "--config", str(cfg), "--scan-working-tree", "--parser", "regex"])
+    assert b_reg.returncode == 0, b_reg.stderr
+    cat_reg = json.loads((ws / "kb" / "_proofcore" / "repo-catalog.json").read_text(encoding="utf-8"))
+    assert cat_reg["summary"]["parser_engine"] == "regex-fallback"
+    assert cat_reg["summary"]["ast_files_parsed"] == 0
+    assert cat_reg["summary"]["e1_runtime"] == 9
+    assert _run([sys.executable, str(KB_SCRIPT), "--config", str(cfg), "validate", "--strict-size"]).returncode == 0
+
+    # 2. If Tree-sitter is installed, strict --parser tree-sitter MUST drop ghost_commented_audit & preserve comment_signals!
+    if ast_extractor.is_treesitter_available("java"):
+        import sqlite3
+
+        b_ast = _run([sys.executable, str(BUILD_SCRIPT), "--config", str(cfg), "--scan-working-tree", "--parser", "tree-sitter"])
+        assert b_ast.returncode == 0, b_ast.stderr
+        cat_ast = json.loads((ws / "kb" / "_proofcore" / "repo-catalog.json").read_text(encoding="utf-8"))
+        assert cat_ast["summary"]["parser_engine"] == "tree-sitter"
+        assert cat_ast["summary"]["ast_files_parsed"] >= 5
+
+        conn = sqlite3.connect(str(ws / "kb" / "_proofcore" / "index.sqlite"))
+        try:
+            tbls = {r[0] for r in conn.execute("SELECT table_name FROM table_refs").fetchall()}
+            assert "wallet_account" in tbls
+            assert "ghost_commented_audit" not in tbls
+            sigs = conn.execute("SELECT signal_kind, snippet FROM comment_signals").fetchall()
+            assert any(k == "warning_comment" and "DO NOT ENABLE IN PROD" in s for k, s in sigs)
+            assert any(k == "commented_guard" and "ghost_commented_audit" in s for k, s in sigs)
+        finally:
+            conn.close()
+
+
+def test_structured_e1_runtime_tagging_precision_and_content_parity(tmp_path: pathlib.Path) -> None:
+    """Structured e1-runtime.json must tag exact tables/endpoints, reject sibling/substring bleed, and catch content drift."""
+    sys.path.insert(0, str(REPO_ROOT / "engine"))
+    import kb as kb_mod  # type: ignore[import-not-found]
+
+    ws = tmp_path / "acmeshop"
+    shutil.copytree(REPO_ROOT / "examples" / "acmeshop", ws)
+    cfg = ws / "kb" / "kb.config.json"
+    assert _run([sys.executable, str(BUILD_SCRIPT), "--config", str(cfg), "--scan-working-tree"]).returncode == 0
+
+    # 1. Exact E1 tags on table & endpoint & prd-check
+    imp_w = json.loads(_run([sys.executable, str(KB_SCRIPT), "--config", str(cfg), "impact", "--table", "wallet_account", "--json"]).stdout)
+    assert imp_w["tables"][0]["e1_status"] == "ACTIVE"
+    imp_j = json.loads(_run([sys.executable, str(KB_SCRIPT), "--config", str(cfg), "impact", "--endpoint", "OrderAutoCancelJob", "--json"]).stdout)
+    assert any(ep.get("e1_status") == "RUNNING" for ep in imp_j["entrypoints"])
+    prd = json.loads(_run([sys.executable, str(KB_SCRIPT), "--config", str(cfg), "prd-check", "用户申请部分退款同时退还优惠券并扣减钱包余额", "--json"]).stdout)
+    s6_prd = prd["section_6_e1_preflight_and_boundaries"]
+    assert any(it["status"] == "RISK_ON" for it in s6_prd["e1_runtime"])
+    # Natural-language Chinese prd-check must surface warning_comment / commented_guard in touched OrderRefundService.java
+    cs_list = s6_prd["comment_signals"]
+    assert any(
+        cs["signal_kind"] == "warning_comment" and "DO NOT ENABLE IN PROD" in cs["snippet"]
+        for cs in cs_list
+    )
+    assert any(
+        cs["signal_kind"] == "commented_guard" and "ghost_commented_audit" in cs["snippet"]
+        for cs in cs_list
+    )
+
+    # 2. Negative precision: sibling job & prefix/substring endpoints must NOT inherit E1 badges
+    fake_eps = [
+        {"repo": "acme-order-java", "name": "OrderAutoCancelJob", "file_path": "OrderAutoCancelJob.java"},
+        {"repo": "acme-order-java", "name": "OrderAutoCancelSiblingJob", "file_path": "OrderAutoCancelJob.java"},
+        {"repo": "acme-order-java", "name": "POST /order/refund_retry", "file_path": "Ctrl.java"},
+    ]
+    kb_mod._annotate_entrypoints_with_e1(
+        fake_eps,
+        [
+            {"id": "E1-1", "resource_type": "job", "name": "OrderAutoCancelJob", "status": "RUNNING", "repo": "acme-order-java", "evidence": "ok", "match_aliases": []},
+            {"id": "E1-2", "resource_type": "endpoint", "name": "/order/refund", "status": "ACTIVE", "repo": "acme-order-java", "evidence": "ok", "match_aliases": []},
+        ],
+    )
+    assert fake_eps[0].get("e1_status") == "RUNNING"
+    assert "e1_status" not in fake_eps[1]
+    assert "e1_status" not in fake_eps[2]
+
+    # 3. In-place status edit (same IDs!) MUST fail validate with proofcore_e1_sync until --cards-only runs!
+    e1_path = ws / "kb" / "04-impact" / "e1-runtime.json"
+    e1_data = json.loads(e1_path.read_text(encoding="utf-8"))
+    e1_data["items"][2]["status"] = "STOPPED"
+    e1_path.write_text(json.dumps(e1_data, indent=2), encoding="utf-8")
+    v_drift = _run([sys.executable, str(KB_SCRIPT), "--config", str(cfg), "validate", "--json"])
+    assert v_drift.returncode == 1
+    assert "proofcore_e1_sync" in {e["check"] for e in json.loads(v_drift.stdout)["errors"]}
+
+    # --cards-only re-syncs e1_runtime -> validate passes again
+    assert _run([sys.executable, str(BUILD_SCRIPT), "--config", str(cfg), "--cards-only"]).returncode == 0
+    assert _run([sys.executable, str(KB_SCRIPT), "--config", str(cfg), "validate", "--json"]).returncode == 0
+
+    # 3b. Non-list string in match_aliases/triggers must emit e1_runtime_schema (NOT misleading proofcore_e1_sync after --cards-only!)
+    e1_bad_list = json.loads(e1_path.read_text(encoding="utf-8"))
+    e1_bad_list["items"][0]["match_aliases"] = "wallet_alias"
+    e1_path.write_text(json.dumps(e1_bad_list, indent=2), encoding="utf-8")
+    assert _run([sys.executable, str(BUILD_SCRIPT), "--config", str(cfg), "--cards-only"]).returncode == 0
+    v_nonlist = _run([sys.executable, str(KB_SCRIPT), "--config", str(cfg), "validate", "--json"])
+    assert v_nonlist.returncode == 1
+    nonlist_checks = {e["check"] for e in json.loads(v_nonlist.stdout)["errors"]}
+    assert "e1_runtime_schema" in nonlist_checks
+    assert "proofcore_e1_sync" not in nonlist_checks
+
+    # 4. Sensitive leaks inside e1-runtime.json (private IP, JSON-escaped Windows path, quoted/key password) rejected by validate
+    e1_data["items"][0]["evidence"] = "connect to " + ".".join(["10", "20", "30", "40"])
+    e1_path.write_text(json.dumps(e1_data, indent=2), encoding="utf-8")
+    v_sens = _run([sys.executable, str(KB_SCRIPT), "--config", str(cfg), "validate", "--cards-only", "--json"])
+    assert v_sens.returncode == 1
+    assert "e1_runtime_sensitive" in {e["check"] for e in json.loads(v_sens.stdout)["errors"]}
+
+    win_path = "C:" + chr(92) + "Users" + chr(92) + "demo" + chr(92) + "ops.log"
+    e1_data["items"][0]["evidence"] = f"see {win_path}"
+    e1_path.write_text(json.dumps(e1_data, indent=2), encoding="utf-8")
+    v_win = _run([sys.executable, str(KB_SCRIPT), "--config", str(cfg), "validate", "--cards-only", "--json"])
+    assert v_win.returncode == 1
+    assert "e1_runtime_sensitive" in {e["check"] for e in json.loads(v_win.stdout)["errors"]}
+
+    e1_data["items"][0]["evidence"] = "pass" + 'word: "Demo987654"'
+    e1_path.write_text(json.dumps(e1_data, indent=2), encoding="utf-8")
+    v_qpw = _run([sys.executable, str(KB_SCRIPT), "--config", str(cfg), "validate", "--cards-only", "--json"])
+    assert v_qpw.returncode == 1
+    assert "e1_runtime_sensitive" in {e["check"] for e in json.loads(v_qpw.stdout)["errors"]}
+
+    # ENV / snake_case secret keys inside free-text evidence (e.g. DB_PASS... / app_secret=...)
+    e1_data["items"][0]["evidence"] = "DB_" + "PASS" + "WORD=Sup3rSecretVal"
+    e1_path.write_text(json.dumps(e1_data, indent=2), encoding="utf-8")
+    v_envpw = _run([sys.executable, str(KB_SCRIPT), "--config", str(cfg), "validate", "--cards-only", "--json"])
+    assert v_envpw.returncode == 1
+    assert "e1_runtime_sensitive" in {e["check"] for e in json.loads(v_envpw.stdout)["errors"]}
+
+    e1_data["items"][0]["evidence"] = "gateway.app_" + "secret=Abc123456xyz"
+    e1_path.write_text(json.dumps(e1_data, indent=2), encoding="utf-8")
+    v_snkpw = _run([sys.executable, str(KB_SCRIPT), "--config", str(cfg), "validate", "--cards-only", "--json"])
+    assert v_snkpw.returncode == 1
+    assert "e1_runtime_sensitive" in {e["check"] for e in json.loads(v_snkpw.stdout)["errors"]}
+
+    e1_data["items"][0]["evidence"] = "ok"
+    e1_data["items"][0]["pass" + "word"] = "Sup3rSecretVal"
+    e1_path.write_text(json.dumps(e1_data, indent=2), encoding="utf-8")
+    v_kpw = _run([sys.executable, str(KB_SCRIPT), "--config", str(cfg), "validate", "--cards-only", "--json"])
+    assert v_kpw.returncode == 1
+    assert "e1_runtime_sensitive" in {e["check"] for e in json.loads(v_kpw.stdout)["errors"]}
